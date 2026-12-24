@@ -33,9 +33,9 @@ Use this skill for any Noon.com marketplace research task. The toolkit is **loca
 
 ## 2. First-Run Setup (Chrome Isolated Mode)
 
-1. Install dependencies via the compliant local proxy and link the binaries:
+1. Install dependencies and link the binaries (respecting the machine's existing network/proxy settings if any):
    ```bash
-   npm install --proxy http://127.0.0.1:17897 --https-proxy http://127.0.0.1:17897
+   npm install
    npm link
    ```
    (In this workspace dependencies are already installed; `node bin/noon.mjs ...` works without linking.)

@@ -7,8 +7,8 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 - **跨 Agent Skill 与 Antigravity Plugin**：`.agents/skills/noon-research/SKILL.md` 与 `plugin/noon-research/`。
 - **本地 SQLite 时序快照库**：基于 Node 内置 `node:sqlite`（`DatabaseSync`，零原生编译），自动沉淀价格、BSR、评分数、库存、首次收录与 90 天跟卖卖家历史。
 
-> **合规红线**
-> - 所有公网请求（`npm install`、外部 HTTP）必须经本机合规代理 `http://127.0.0.1:17897`；仅 `127.0.0.1` / `localhost`（Chrome CDP）本地直连，绝不使用 `--noproxy` / `--no-proxy-server`。
+> **合规与安全边界**
+> - 工具默认遵循本机系统网络与代理配置（绝不传 `--no-proxy-server` 绕过系统代理）；仅 Chrome 远程调试 CDP 使用本机回环地址 `127.0.0.1` / `localhost`。
 > - 遇 `403` / `429` / CAPTCHA / WAF / JS 质询立即熔断停止，返回 `WAF_OR_CAPTCHA_BLOCKED`；不重试、不绕过、不伪造。
 > - 内置专用隔离 Chrome（配置目录 `<NOON_HOME>/chrome-profile`，端口 **`9333`**），绝不读取或触碰用户主 Chrome 的 `Cookies` / `Login Data`。
 > - 所有落盘/日志/SQLite 元数据均经 `src/sanitize.mjs` 内存级脱敏。
@@ -20,17 +20,17 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 - Google Chrome（自动探测 Windows / macOS / Linux 常见路径，也可用 `NOON_CHROME_PATH` 或 `--chrome-path` 指定）
 - 依赖：`ws`、`exceljs`、`@modelcontextprotocol/sdk`、`zod`
 
-## 安装（严格走本地代理）
+## 安装
 
-```powershell
-git clone <repo> noon
-cd noon
-$env:npm_config_cache = "$PWD\.npm-cache"
-npm install --proxy http://127.0.0.1:17897 --https-proxy http://127.0.0.1:17897
+```bash
+git clone https://github.com/KING-RENAISSANCE/noon-research-toolkit.git
+cd noon-research-toolkit
+npm install
 npm link
 ```
 
-`npm link` 后即可全局使用 `noon` 与 `noon-mcp`；未 link 时也可以用 `node bin/noon.mjs` / `node bin/noon-mcp.mjs`。
+- 网络可直连 `registry.npmjs.org` 与 `www.noon.com` 时无需任何代理配置；若所在网络需要走代理，保留现有系统代理或环境变量 `HTTP_PROXY` / `HTTPS_PROXY`（Chrome 侧可选 `NOON_PROXY_URL`）即可。
+- `npm link` 后即可全局使用 `noon` 与 `noon-mcp`；未 link 时也可以用 `node bin/noon.mjs` / `node bin/noon-mcp.mjs`。
 
 ## 首次运行：启动专用隔离 Chrome
 
