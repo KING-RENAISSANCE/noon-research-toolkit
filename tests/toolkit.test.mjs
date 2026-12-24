@@ -34,17 +34,24 @@ import {
   SLIM_PRODUCT_COLUMNS,
   parseBsrInfo,
   normalizeCatalogHit,
+  extractBrandFacetMap,
   compileTitleRegex,
   buildCatalogApiUrl,
+  DEFAULT_SWEEP_SORTS,
+  parseSortList,
   fetchCategory,
   fetchSearch,
   fetchSuggestions,
   fetchReviews,
   fetchPdp,
+  normalizePdpApiResponse,
+  parseBatchSkuInputs,
+  fetchPdpBatch,
 } from '../src/core/noon-api.mjs';
 import {
   canonicalizeBrandLabel,
   applyCanonicalBrands,
+  annotateSharedReviewPools,
   dedupeProducts,
   computeQuantiles,
   computeMarketSummary,
@@ -1162,7 +1169,7 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.1.0');
+  assert.equal(versionEnvelope.data.version, '1.2.0');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1288,7 +1295,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
-  assert.equal(init.result.serverInfo.version, '1.1.0');
+  assert.equal(init.result.serverInfo.version, '1.2.0');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1302,6 +1309,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
     'noon_search',
     'noon_suggest',
     'noon_pdp',
+    'noon_pdp_batch',
     'noon_reviews',
     'noon_market_summary',
     'noon_new_winners',
@@ -1312,7 +1320,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   ]) {
     assert.ok(toolNames.includes(required), `MCP tool missing: ${required}`);
   }
-  assert.ok(toolNames.length >= 15);
+  assert.ok(toolNames.length >= 16);
 
   const toolByName = new Map(list.result.tools.map((t) => [t.name, t]));
   const propsOf = (name) => toolByName.get(name)?.inputSchema?.properties || {};
@@ -1324,6 +1332,14 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.ok(propsOf('noon_new_winners').keyword, 'noon_new_winners must expose keyword');
   assert.ok(propsOf('noon_search').titleInclude, 'noon_search must expose titleInclude');
   assert.ok(propsOf('noon_search').titleExclude, 'noon_search must expose titleExclude');
+  assert.ok(propsOf('noon_search').sweepSorts, 'noon_search must expose sweepSorts');
+  assert.ok(propsOf('noon_search').sorts, 'noon_search must expose sorts');
+  assert.ok(propsOf('noon_pdp').mode, 'noon_pdp must expose mode');
+  assert.ok(propsOf('noon_pdp').withCarousels, 'noon_pdp must expose withCarousels');
+  assert.ok(propsOf('noon_pdp_batch').skus, 'noon_pdp_batch must expose skus');
+  assert.ok(propsOf('noon_pdp_batch').inputPath, 'noon_pdp_batch must expose inputPath');
+  assert.ok(propsOf('noon_pdp_batch').checkpointPath, 'noon_pdp_batch must expose checkpointPath');
+  assert.ok(propsOf('noon_pdp_batch').outPath, 'noon_pdp_batch must expose outPath');
   assert.ok(propsOf('noon_category').titleInclude, 'noon_category must expose titleInclude');
   assert.ok(propsOf('noon_category').titleExclude, 'noon_category must expose titleExclude');
   assert.ok(propsOf('noon_snapshot_save').query, 'noon_snapshot_save must expose query');
@@ -1358,7 +1374,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.1.0');
+  assert.equal(plugin.version, '1.2.0');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -2237,6 +2253,12 @@ test('v1.1 CLI subprocess: --help flags, snapshot list --query and JSON export e
     '--json-array',
     '--source-type',
     '--keyword <keyword>',
+    '--sweep-sorts',
+    '--batch',
+    '--no-resume',
+    '--fast',
+    '--ssr',
+    '--no-carousels',
   ]) {
     assert.ok(helpEnvelope.data.usage.includes(flag), `help usage missing ${flag}`);
   }
@@ -2352,4 +2374,1028 @@ test('v1.1 CLI subprocess: --help flags, snapshot list --query and JSON export e
   assert.ok(Array.isArray(legacyExported));
   assert.equal(legacyExported.length, 1);
   assert.equal(legacyExported[0].targetKey, 'search:sata ssd');
+});
+
+// ---------------------------------------------------------------------------
+// v1.2.0 feature tests
+// ---------------------------------------------------------------------------
+
+test('v1.2 brand facet dictionary: extractBrandFacetMap, brand_source resolution and generic brand aggregation', () => {
+  const facets = [
+    {
+      code: 'fulfillment',
+      name: 'Fulfilled by',
+      data: [{ code: 'rocket', name: 'Supermall' }],
+    },
+    {
+      code: 'BRAND',
+      name: 'Brand',
+      data: [
+        { code: 'kingspec', name: 'KingSpec' },
+        { code: ' Samsung ', name: ' Samsung ' },
+        { code: '', name: 'Ignored Empty Code' },
+        { code: 'noname', name: '' },
+      ],
+    },
+  ];
+  const brandFacetMap = extractBrandFacetMap(facets);
+  assert.ok(brandFacetMap instanceof Map);
+  assert.equal(brandFacetMap.size, 2);
+  assert.equal(brandFacetMap.get('kingspec'), 'KingSpec');
+  assert.equal(brandFacetMap.get('samsung'), 'Samsung');
+  assert.equal(extractBrandFacetMap(null).size, 0);
+  assert.equal(extractBrandFacetMap([{ code: 'brand', data: [] }]).size, 0);
+
+  const genericRaw = normalizeCatalogHit(
+    { sku: 'G1', brand: null, brand_code: 'generic', name: 'Generic SSD' },
+    { site: 'uae-en' },
+  );
+  assert.equal(genericRaw.brand_canonical, null);
+  assert.equal(genericRaw.brand_source, 'generic');
+
+  const kingspecRaw = normalizeCatalogHit(
+    { sku: 'K1', brand: null, brand_code: 'kingspec', name: 'KingSpec P3 SSD' },
+    { site: 'uae-en' },
+  );
+  assert.equal(kingspecRaw.brand_canonical, null);
+  assert.equal(kingspecRaw.brand_source, 'brand_code');
+
+  const items = [
+    { sku: 'K1', name: 'KingSpec P3', brand: null, brand_code: 'kingspec', price: 100 },
+    { sku: 'K2', name: 'KingSpec P2', brand: null, brand_code: 'kingspec', price: 110 },
+    { sku: 'S1', name: 'Samsung 990', brand: 'Samsung', brand_code: 'samsung', price: 200 },
+    { sku: 'C1', name: 'Crucial MX', brand: 'Crucial', brand_code: 'crucial', price: 80 },
+    { sku: 'G1', name: 'Generic SSD', brand: null, brand_code: 'generic', price: 50 },
+    { sku: 'M1', name: 'Mystery SSD', brand: null, brand_code: 'mysterybrand', price: 70 },
+    { sku: 'U1', name: 'No brand SSD', brand: null, brand_code: null, price: 60 },
+  ];
+  applyCanonicalBrands(items, { brandFacetMap });
+  assert.equal(items[0].brand, null);
+  assert.equal(items[0].brand_canonical, 'KingSpec');
+  assert.equal(items[0].brand_source, 'brand_facet');
+  assert.equal(items[1].brand_canonical, 'KingSpec');
+  assert.equal(items[1].brand_source, 'brand_facet');
+  assert.equal(items[2].brand, 'Samsung');
+  assert.equal(items[2].brand_canonical, 'Samsung');
+  assert.equal(items[2].brand_source, 'brand');
+  assert.equal(items[3].brand, 'Crucial');
+  assert.equal(items[3].brand_canonical, 'Crucial');
+  assert.equal(items[3].brand_source, 'brand');
+  assert.equal(items[4].brand_canonical, null);
+  assert.equal(items[4].brand_source, 'generic');
+  assert.equal(items[5].brand_canonical, 'mysterybrand');
+  assert.equal(items[5].brand_source, 'brand_code');
+  assert.equal(items[6].brand_canonical, null);
+  assert.equal(items[6].brand_source, 'unknown');
+
+  // codeToBrand fallback: no facet map, but one item carries both brand and brand_code.
+  const codeItems = [
+    { sku: 'X1', brand: 'KingSpec', brand_code: 'kingspec' },
+    { sku: 'X2', brand: null, brand_code: 'kingspec' },
+  ];
+  applyCanonicalBrands(codeItems);
+  assert.equal(codeItems[0].brand, 'KingSpec');
+  assert.equal(codeItems[0].brand_canonical, 'KingSpec');
+  assert.equal(codeItems[1].brand_canonical, 'KingSpec');
+  assert.equal(codeItems[1].brand_source, 'brand_code');
+
+  const summary = computeMarketSummary({ site: 'uae-en', currency: 'AED', items });
+  assert.equal(summary.organicUniqueSkuCount, 7);
+  assert.equal(summary.genericBrandCount, 1);
+  assert.equal(summary.genericBrandSharePct, 14.29);
+  assert.equal(summary.unknownBrandCount, 1);
+  assert.equal(summary.unknownBrandSharePct, 14.29);
+  assert.equal(summary.brandSourceBreakdown.brand, 2);
+  assert.equal(summary.brandSourceBreakdown.brand_facet, 2);
+  assert.equal(summary.brandSourceBreakdown.brand_code, 1);
+  assert.equal(summary.brandSourceBreakdown.generic, 1);
+  assert.equal(summary.brandSourceBreakdown.unknown, 1);
+  const brandRows = new Map(summary.brandShareTop10.map((row) => [row.brand, row]));
+  assert.equal(brandRows.get('KingSpec').count, 2);
+  assert.equal(brandRows.get('(generic)').count, 1);
+  assert.equal(brandRows.get('(unknown)').count, 1);
+  assert.equal(brandRows.get('(generic)').sharePct, 14.29);
+});
+
+test('v1.2 plp_specifications and is_selling_fast normalization plus sellingFast summary stats', () => {
+  const fast = normalizeCatalogHit(
+    {
+      sku: 'F1',
+      brand: 'Samsung',
+      name: 'Fast SSD',
+      price: 100,
+      plp_specifications: {
+        'Storage Capacity': ' 1 TB ',
+        'Connection Type': '<b>USB-C</b>',
+        Empty: '   ',
+      },
+      nudges: [{ code: 'selling_fast', text: 'Selling fast' }],
+    },
+    { site: 'uae-en' },
+  );
+  assert.deepEqual(fast.plp_specifications, {
+    'Storage Capacity': '1 TB',
+    'Connection Type': 'USB-C',
+  });
+  assert.equal(fast.is_selling_fast, true);
+
+  const emptySpecs = normalizeCatalogHit(
+    { sku: 'F2', brand: 'Samsung', name: 'Empty specs', plp_specifications: {} },
+    { site: 'uae-en' },
+  );
+  assert.equal(emptySpecs.plp_specifications, null);
+  assert.equal(emptySpecs.is_selling_fast, false);
+
+  const flagFast = normalizeCatalogHit(
+    { sku: 'F3', name: 'Flag fast', is_selling_fast: true, nudges: [] },
+    { site: 'uae-en' },
+  );
+  assert.equal(flagFast.is_selling_fast, true);
+
+  const textFast = normalizeCatalogHit(
+    { sku: 'F4', name: 'Text fast', nudges: [{ text: 'Selling out fast!' }] },
+    { site: 'uae-en' },
+  );
+  assert.equal(textFast.is_selling_fast, true);
+
+  const stringNudgeFast = normalizeCatalogHit(
+    { sku: 'F5', name: 'String fast', nudges: ['Selling fast'] },
+    { site: 'uae-en' },
+  );
+  assert.equal(stringNudgeFast.is_selling_fast, true);
+
+  const notFast = normalizeCatalogHit(
+    { sku: 'F6', name: 'Normal', nudges: [{ text: '#16 in Internal SSDs' }] },
+    { site: 'uae-en' },
+  );
+  assert.equal(notFast.is_selling_fast, false);
+
+  const summary = computeMarketSummary({
+    site: 'uae-en',
+    currency: 'AED',
+    items: [
+      { sku: 'F1', brand: 'Samsung', name: 'Fast', price: 100, is_selling_fast: true },
+      { sku: 'F2', brand: 'Samsung', name: 'Slow', price: 120, is_selling_fast: false },
+    ],
+  });
+  assert.deepEqual(summary.sellingFast, { count: 1, sharePct: 50 });
+});
+
+test('v1.2 annotateSharedReviewPools flags variant review pools and dedupes series rating counts', () => {
+  const items = [];
+  for (let i = 0; i < 4; i += 1) {
+    items.push({
+      sku: `SAM-${i}`,
+      brand: 'Samsung',
+      brand_canonical: 'Samsung',
+      rating_value: 4.7,
+      rating_count: 241,
+      price: 100 + i,
+    });
+  }
+  for (let i = 0; i < 2; i += 1) {
+    items.push({
+      sku: `LEX-${i}`,
+      brand: 'Lexar',
+      brand_canonical: 'Lexar',
+      rating_value: 4.6,
+      rating_count: 269,
+      price: 80 + i,
+    });
+  }
+  items.push({
+    sku: 'WD-0',
+    brand: 'WD',
+    brand_canonical: 'WD',
+    rating_value: 4.5,
+    rating_count: 100,
+    price: 200,
+  });
+  for (let i = 0; i < 2; i += 1) {
+    items.push({
+      sku: `TINY-${i}`,
+      brand: 'Kingston',
+      brand_canonical: 'Kingston',
+      rating_value: 4.5,
+      rating_count: 2,
+      price: 50 + i,
+    });
+  }
+  const originalLength = items.length;
+  const stats = annotateSharedReviewPools(items);
+  assert.equal(items.length, originalLength);
+
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal(items[i].suspected_shared_review_pool, true);
+    assert.equal(items[i].review_pool_key, 'samsung|4.70|241');
+    assert.equal(items[i].review_pool_sku_count, 4);
+  }
+  for (let i = 4; i < 6; i += 1) {
+    assert.equal(items[i].suspected_shared_review_pool, true);
+    assert.equal(items[i].review_pool_key, 'lexar|4.60|269');
+    assert.equal(items[i].review_pool_sku_count, 2);
+  }
+  assert.equal(items[6].suspected_shared_review_pool, false);
+  assert.equal(items[6].review_pool_key, null);
+  assert.equal(items[6].review_pool_sku_count, 1);
+  for (let i = 7; i < 9; i += 1) {
+    assert.equal(items[i].suspected_shared_review_pool, false);
+    assert.equal(items[i].review_pool_key, null);
+    assert.equal(items[i].review_pool_sku_count, 1);
+  }
+
+  assert.equal(stats.rawRatingCountSum, 241 * 4 + 269 * 2 + 100 + 2 + 2);
+  assert.equal(stats.dedupedSeriesRatingCount, 241 + 269 + 100 + 2 + 2);
+  assert.equal(stats.sharedReviewPoolGroupCount, 2);
+  assert.equal(stats.sharedReviewPoolSkuCount, 6);
+  assert.equal(stats.groups.length, 2);
+  assert.equal(stats.groups[0].poolKey, 'samsung|4.70|241');
+  assert.equal(stats.groups[0].skuCount, 4);
+  assert.equal(stats.groups[0].ratingCount, 241);
+  assert.equal(stats.groups[0].ratingValue, 4.7);
+  assert.equal(stats.groups[0].skus.length, 4);
+  assert.equal(stats.groups[1].poolKey, 'lexar|4.60|269');
+  assert.equal(stats.groups[1].skuCount, 2);
+
+  const summary = computeMarketSummary({ site: 'uae-en', currency: 'AED', items });
+  assert.equal(summary.ratingStats.totalRatingCount, 241 * 4 + 269 * 2 + 100 + 2 + 2);
+  assert.equal(summary.ratingStats.dedupedSeriesRatingCount, 241 + 269 + 100 + 2 + 2);
+  assert.equal(summary.ratingStats.sharedReviewPoolGroupCount, 2);
+  assert.equal(summary.ratingStats.sharedReviewPoolSkuCount, 6);
+  assert.equal(summary.ratingStats.sharedReviewPoolGroups.length, 2);
+  assert.equal(
+    summary.ratingStats.sharedReviewPoolWarning,
+    'Detected 2 shared review pool(s) covering 6 SKUs; use dedupedSeriesRatingCount instead of summing rating_count across variant SKUs.',
+  );
+
+  const noPoolItems = [
+    { sku: 'ONE', brand: 'Samsung', rating_value: 4.7, rating_count: 241 },
+    { sku: 'TWO', brand: 'Samsung', rating_value: 4.7, rating_count: 242 },
+  ];
+  const noPoolSummary = computeMarketSummary({ items: noPoolItems });
+  assert.equal(noPoolSummary.ratingStats.sharedReviewPoolGroupCount, 0);
+  assert.equal(noPoolSummary.ratingStats.sharedReviewPoolWarning, null);
+});
+
+test('v1.2 coverage metrics and --sweep-sorts multi-sort merging', async () => {
+  assert.deepEqual([...DEFAULT_SWEEP_SORTS], [
+    'popularity',
+    'price_asc',
+    'price_desc',
+    'new_arrivals',
+  ]);
+  assert.equal(Object.isFrozen(DEFAULT_SWEEP_SORTS), true);
+  assert.deepEqual(parseSortList('popularity, price_asc'), ['popularity', 'price_asc']);
+  assert.deepEqual(parseSortList(['price_desc', 'new_arrivals', 'price_desc']), [
+    'price_desc',
+    'new_arrivals',
+  ]);
+  assert.throws(
+    () => parseSortList('popularity,bogus'),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => parseSortList(''),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  let invalidCalls = 0;
+  const invalidSession = {
+    async fetchApiJson() {
+      invalidCalls += 1;
+      return { data: { hits: [] } };
+    },
+  };
+  await assert.rejects(
+    () => fetchSearch(invalidSession, { site: 'uae-en', query: 'ssd', sorts: 'bogus' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.equal(invalidCalls, 0, 'invalid --sorts must fail before any network fetch');
+
+  const sliceHits = {
+    'popularity:desc': [
+      { sku: 'A', name: 'SSD A', brand: 'Samsung', price: 100, is_ad: false },
+      { sku: 'B', name: 'SSD B', brand: 'Samsung', price: 150, is_ad: false },
+    ],
+    'price:asc': [
+      { sku: 'B', name: 'SSD B', brand: 'Samsung', price: 150, is_ad: false },
+      { sku: 'C', name: 'SSD C', brand: 'Apple', price: 200, is_ad: false },
+    ],
+    'price:desc': [
+      { sku: 'C', name: 'SSD C', brand: 'Apple', price: 200, is_ad: false },
+      { sku: 'D', name: 'SSD D', brand: 'WD', price: 250, is_ad: false },
+    ],
+    'new_arrivals:desc': [
+      { sku: 'D', name: 'SSD D', brand: 'WD', price: 250, is_ad: false },
+      { sku: 'A', name: 'SSD A ad', brand: 'Samsung', price: 100, is_ad: true },
+    ],
+  };
+  const sweepUrls = [];
+  const sweepSession = {
+    async fetchApiJson({ url }) {
+      sweepUrls.push(url);
+      const parsed = new URL(url);
+      const key = `${parsed.searchParams.get('sort[by]')}:${parsed.searchParams.get('sort[dir]')}`;
+      return {
+        data: {
+          hits: sliceHits[key] || [],
+          nbHits: 10,
+          nbPages: 1,
+          hitsPerPage: 10,
+          facets: [
+            {
+              code: 'brand',
+              name: 'Brand',
+              data: [
+                { code: 'samsung', name: 'Samsung' },
+                { code: 'wd', name: 'WD' },
+              ],
+            },
+          ],
+        },
+      };
+    },
+  };
+  const catalog = await fetchSearch(sweepSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 1,
+    sweepSorts: true,
+  });
+  assert.equal(sweepUrls.length, 4);
+  assert.ok(sweepUrls.some((url) => url.includes('sort[by]=popularity')));
+  assert.ok(sweepUrls.some((url) => url.includes('sort[by]=price') && url.includes('sort[dir]=asc')));
+  assert.ok(sweepUrls.some((url) => url.includes('sort[by]=price') && url.includes('sort[dir]=desc')));
+  assert.ok(sweepUrls.some((url) => url.includes('sort[by]=new_arrivals')));
+
+  assert.equal(catalog.sweepSorts, true);
+  assert.deepEqual(catalog.sortsFetched, [...DEFAULT_SWEEP_SORTS]);
+  assert.equal(catalog.perSliceStats.length, 4);
+  assert.deepEqual(catalog.perSliceStats.map((s) => s.sort), [...DEFAULT_SWEEP_SORTS]);
+  assert.equal(catalog.perSliceStats[0].pagesFetched, 1);
+  assert.equal(catalog.perSliceStats[0].rawRows, 2);
+  assert.equal(catalog.perSliceStats[0].organicUniqueSkus, 2);
+  assert.equal(catalog.perSliceStats[3].organicUniqueSkus, 1);
+  assert.equal(catalog.perSliceStats[0].nbHits, 10);
+  assert.equal(catalog.perSliceStats[0].nbPages, 1);
+
+  assert.equal(catalog.items.length, 4);
+  assert.deepEqual(catalog.items.map((i) => i.sku).sort(), ['A', 'B', 'C', 'D']);
+  const bySku = new Map(catalog.items.map((item) => [item.sku, item]));
+  assert.equal(bySku.get('A').is_sponsored, false);
+  assert.equal(bySku.get('A').matched_sorts, 'popularity,new_arrivals');
+  assert.equal(bySku.get('B').matched_sorts, 'popularity,price_asc');
+  assert.equal(bySku.get('C').matched_sorts, 'price_asc,price_desc');
+  assert.equal(bySku.get('D').matched_sorts, 'price_desc,new_arrivals');
+  assert.equal(catalog.rawRowCount, 8);
+  assert.equal(catalog.adCount, 1);
+  assert.equal(catalog.organicUniqueBeforeFilter, 4);
+  assert.equal(catalog.coveragePct, 40);
+  assert.equal(
+    catalog.coverageNote,
+    'Multi-sort sweep (popularity,price_asc,price_desc,new_arrivals) captured 4/10 unique organic SKUs (40% coverage).',
+  );
+  assert.equal(catalog.sharedReviewPoolGroupCount, 0);
+  assert.equal(catalog.sharedReviewPoolSkuCount, 0);
+
+  const summary = computeMarketSummary(catalog);
+  assert.equal(summary.coveragePct, 40);
+  assert.equal(summary.coverageNote, catalog.coverageNote);
+  assert.equal(summary.sweepSorts, true);
+  assert.deepEqual(summary.sortsFetched, [...DEFAULT_SWEEP_SORTS]);
+  const winners = findNewWinners(catalog, { limit: 10 });
+  assert.equal(winners.coveragePct, 40);
+  assert.equal(winners.coverageNote, catalog.coverageNote);
+  assert.equal(winners.sweepSorts, true);
+  assert.deepEqual(winners.sortsFetched, [...DEFAULT_SWEEP_SORTS]);
+
+  const singleSession = {
+    async fetchApiJson() {
+      return {
+        data: {
+          hits: [
+            { sku: 'A', name: 'SSD A', brand: 'Samsung', price: 100 },
+            { sku: 'B', name: 'SSD B', brand: 'Samsung', price: 120 },
+          ],
+          nbHits: 10,
+          nbPages: 1,
+          hitsPerPage: 10,
+        },
+      };
+    },
+  };
+  const single = await fetchSearch(singleSession, { site: 'uae-en', query: 'ssd', pages: 1 });
+  assert.equal(single.sweepSorts, false);
+  assert.deepEqual(single.sortsFetched, ['popularity']);
+  assert.equal(single.perSliceStats, null);
+  assert.equal(single.coveragePct, 20);
+  assert.equal(
+    single.coverageNote,
+    'Partial sample: captured 2/10 organic SKUs (20% coverage; search/category capped at 1 pages). Use --sweep-sorts to merge multiple sort slices for broader coverage.',
+  );
+  assert.ok(single.items.every((item) => item.matched_sorts === null));
+});
+
+test('v1.2 PDP v3 JSON API normalization and fetchPdp api/auto/ssr modes with WAF stop', async () => {
+  const productFixture = {
+    sku: 'N100',
+    product_title: 'Kingston NV3 1TB SSD',
+    long_description: 'Fast NVMe SSD',
+    brand: 'Kingston',
+    brand_code: 'kingston',
+    category_code: 'electronics/ssd',
+    offer_code: 'o2',
+    specifications: [
+      { name: 'Model Number', value: 'SNV3S/1000G' },
+      { name: 'Color', value: 'Blue' },
+      { name: 'Storage Capacity', value: '1 TB' },
+    ],
+    feature_bullets: ['Fast', 'Reliable'],
+    groups: [{ name: 'Capacity', values: ['1 TB', '2 TB'] }],
+    images: ['https://f.nooncdn.com/a.jpg'],
+    breadcrumbs: [
+      { name: 'Home', code: '' },
+      { name: 'SSD', code: 'ssd' },
+    ],
+    fbt_offers: [
+      {
+        sku: 'F1',
+        url: 'https://www.noon.com/uae-en/x/F1/p/',
+        image_url: 'https://f.nooncdn.com/f1.jpg',
+      },
+    ],
+    best_seller: { rank: 1 },
+    ai_overview: { summary: 'Great SSD' },
+    product_rating: { value: 4.7, count: 241 },
+    variants: [
+      {
+        variant: '1 TB',
+        offers: [
+          {
+            offer_code: 'o1',
+            sku: 'N100-1',
+            store_name: 'Seller A',
+            partner_code: 'p1',
+            price: 220,
+            sale_price: 200,
+            stock: 5,
+            is_express: true,
+            fulfillment_type: 'express',
+            delivery_eta: 'Tomorrow',
+            warranty: '1 Year',
+            seller_rating: 4.6,
+            seller_positive_pct: 92,
+            seller_rating_count: 50,
+            is_buyable: true,
+            is_bestseller: true,
+            nudges: [{ code: 'x', text: '#1' }],
+          },
+          {
+            offer_code: 'o2',
+            sku: 'N100-2',
+            store_name: 'Seller B',
+            partner_code: 'p2',
+            price: 210,
+            stock: 2,
+            is_buyable: true,
+          },
+        ],
+      },
+      {
+        variant: '2 TB',
+        offers: [
+          {
+            offer_code: 'o3',
+            sku: 'N100-3',
+            store_name: 'Seller C',
+            partner_code: 'p3',
+            price: 250,
+            sale_price: 240,
+            stock: 0,
+            is_buyable: false,
+          },
+        ],
+      },
+    ],
+  };
+  const payload = { product: productFixture };
+  assert.equal(normalizePdpApiResponse(null), null);
+  assert.equal(normalizePdpApiResponse({ product: null }), null);
+  const normalized = normalizePdpApiResponse(payload, {
+    siteConfig: resolveSite('uae-en'),
+    sku: 'N100',
+    pdpUrl: 'https://www.noon.com/uae-en/-/N100/p/',
+  });
+  assert.equal(normalized.dataSource, 'catalog_v3_pdp_api');
+  assert.equal(normalized.site, 'uae-en');
+  assert.equal(normalized.currency, 'AED');
+  assert.equal(normalized.sku, 'N100');
+  assert.equal(normalized.pdpUrl, 'https://www.noon.com/uae-en/-/N100/p/');
+  assert.equal(normalized.url, 'https://www.noon.com/uae-en/-/N100/p/');
+  assert.equal(normalized.title, 'Kingston NV3 1TB SSD');
+  assert.equal(normalized.name, 'Kingston NV3 1TB SSD');
+  assert.equal(normalized.description, 'Fast NVMe SSD');
+  assert.deepEqual(normalized.featureBullets, ['Fast', 'Reliable']);
+  assert.equal(normalized.brand, 'Kingston');
+  assert.equal(normalized.brandCode, 'kingston');
+  assert.equal(normalized.categoryCode, 'electronics/ssd');
+  assert.deepEqual(normalized.breadcrumbs, productFixture.breadcrumbs);
+  assert.equal(normalized.manufacturer, null);
+  assert.equal(normalized.model, 'SNV3S/1000G');
+  assert.equal(normalized.color, 'Blue');
+  assert.deepEqual(normalized.images, ['https://f.nooncdn.com/a.jpg']);
+  assert.deepEqual(normalized.specifications, {
+    'Model Number': 'SNV3S/1000G',
+    Color: 'Blue',
+    'Storage Capacity': '1 TB',
+  });
+  assert.equal(normalized.allOffers.length, 3);
+  assert.equal(normalized.allOffers[0].offer_code, 'o1');
+  assert.equal(normalized.allOffers[0].variant, '1 TB');
+  assert.equal(normalized.allOffers[0].store_name, 'Seller A');
+  assert.equal(normalized.allOffers[0].effective_price, 200);
+  assert.equal(normalized.allOffers[0].is_express, true);
+  assert.equal(normalized.allOffers[0].fulfillment_type, 'express');
+  assert.equal(normalized.allOffers[0].seller_rating, 4.6);
+  assert.equal(normalized.allOffers[0].seller_positive_pct, 92);
+  assert.equal(normalized.allOffers[0].seller_rating_count, 50);
+  assert.equal(normalized.allOffers[2].is_buyable, false);
+  assert.equal(normalized.totalOffersCount, 3);
+  assert.equal(normalized.otherOffersCount, 2);
+  assert.equal(normalized.otherOffersText, '2 offers from other sellers');
+  assert.equal(normalized.offers.price, 210);
+  assert.equal(normalized.offers.salePrice, null);
+  assert.equal(normalized.offers.effectivePrice, 210);
+  assert.equal(normalized.offers.listPrice, 210);
+  assert.equal(normalized.offers.currency, 'AED');
+  assert.equal(normalized.offers.seller, 'Seller B');
+  assert.equal(normalized.offers.offerCode, 'o2');
+  assert.equal(normalized.offers.stock, 2);
+  assert.equal(normalized.offers.deliveryEta, null);
+  assert.equal(normalized.offers.warranty, null);
+  assert.equal(normalized.offers.offerCount, 3);
+  assert.equal(normalized.offers.minOfferPrice, 200);
+  assert.equal(normalized.offers.maxOfferPrice, 240);
+  assert.equal(normalized.offers.validFrom, null);
+  assert.equal(normalized.offers.priceValidUntil, null);
+  assert.equal(normalized.offers.availability, 'https://schema.org/InStock');
+  assert.deepEqual(normalized.rating, { value: 4.7, count: 241, best: 5 });
+  assert.equal(normalized.groups.length, 1);
+  assert.deepEqual(normalized.fbtOffers, [
+    {
+      sku: 'F1',
+      url: 'https://www.noon.com/uae-en/x/F1/p/',
+      image_url: 'https://f.nooncdn.com/f1.jpg',
+    },
+  ]);
+  assert.deepEqual(normalized.bestSeller, { rank: 1 });
+  assert.deepEqual(normalized.aiOverview, { summary: 'Great SSD' });
+  assert.equal(normalized.earliestReviewDate, null);
+  assert.equal(normalized.capturedNetworkCount, 1);
+
+  const apiCalls = [];
+  const apiSession = {
+    async fetchApiJson({ url, method }) {
+      apiCalls.push({ url, method });
+      if (url.includes('/pdp/carousels')) {
+        return {
+          data: {
+            same_brand: {
+              hits: [
+                {
+                  sku: 'C1',
+                  name: 'Competitor SSD',
+                  brand: 'Kingston',
+                  price: 150,
+                  deal_expires: '2026-12-24T23:59:59Z',
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (url.endsWith('/u/-/N100/p/')) return { data: payload };
+      throw new Error(`unexpected URL ${url}`);
+    },
+    async loadPageSnapshot() {
+      throw new Error('SSR must not be called in api mode');
+    },
+  };
+  const apiPdp = await fetchPdp(apiSession, { site: 'uae-en', skuOrUrl: 'N100', mode: 'api' });
+  assert.equal(apiCalls.length, 2);
+  assert.equal(
+    apiCalls[0].url,
+    'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/-/N100/p/',
+  );
+  assert.equal(apiCalls[0].method, 'GET');
+  assert.equal(
+    apiCalls[1].url,
+    'https://www.noon.com/_vs/mp/mp-customer-discovery-api/api/pdp/carousels',
+  );
+  assert.equal(apiCalls[1].method, 'POST');
+  assert.equal(apiPdp.dataSource, 'catalog_v3_pdp_api');
+  assert.equal(apiPdp.carousels.same_brand.length, 1);
+  assert.equal(apiPdp.dealExpires.length, 1);
+
+  const noProductSession = {
+    async fetchApiJson() {
+      return { data: {} };
+    },
+  };
+  await assert.rejects(
+    () =>
+      fetchPdp(noProductSession, {
+        site: 'uae-en',
+        skuOrUrl: 'N404',
+        mode: 'api',
+        withCarousels: false,
+      }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.UPSTREAM_HTTP_ERROR &&
+      err.message === 'Noon PDP API returned no product for SKU N404',
+  );
+
+  const legacySnapshot = {
+    url: 'https://www.noon.com/uae-en/-/N200/p/',
+    title: 'Legacy PDP',
+    ldJson: [
+      {
+        '@type': 'Product',
+        name: 'Legacy SSD',
+        brand: { name: 'Crucial' },
+        additionalProperty: [{ name: 'Interface', value: 'SATA' }],
+        offers: { price: 99, priceCurrency: 'AED' },
+      },
+    ],
+    capturedNetworkJson: [],
+  };
+  let autoApiCalls = 0;
+  const autoSession = {
+    async fetchApiJson() {
+      autoApiCalls += 1;
+      throw new Error('api unavailable');
+    },
+    async loadPageSnapshot() {
+      return legacySnapshot;
+    },
+  };
+  const autoPdp = await fetchPdp(autoSession, {
+    site: 'uae-en',
+    skuOrUrl: 'N200',
+    mode: 'auto',
+    withCarousels: false,
+  });
+  assert.equal(autoApiCalls, 1);
+  assert.equal(autoPdp.dataSource, 'pdp_ssr_ldjson');
+  assert.equal(autoPdp.specifications.Interface, 'SATA');
+  assert.equal(autoPdp.earliestReviewDate, null);
+
+  let ssrApiCalls = 0;
+  let ssrPageCalls = 0;
+  const ssrSession = {
+    async fetchApiJson() {
+      ssrApiCalls += 1;
+      throw new Error('must not call api');
+    },
+    async loadPageSnapshot() {
+      ssrPageCalls += 1;
+      return legacySnapshot;
+    },
+  };
+  const ssrPdp = await fetchPdp(ssrSession, {
+    site: 'uae-en',
+    skuOrUrl: 'N200',
+    mode: 'ssr',
+    withCarousels: false,
+  });
+  assert.equal(ssrApiCalls, 0);
+  assert.equal(ssrPageCalls, 1);
+  assert.equal(ssrPdp.dataSource, 'pdp_ssr_ldjson');
+
+  await assert.rejects(
+    () => fetchPdp({}, { site: 'uae-en', skuOrUrl: 'N1', mode: 'bogus' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  let wafCalls = 0;
+  let wafPageCalls = 0;
+  const wafSession = {
+    async fetchApiJson() {
+      wafCalls += 1;
+      throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked');
+    },
+    async loadPageSnapshot() {
+      wafPageCalls += 1;
+      return legacySnapshot;
+    },
+  };
+  await assert.rejects(
+    () =>
+      fetchPdp(wafSession, {
+        site: 'uae-en',
+        skuOrUrl: 'N300',
+        mode: 'auto',
+        withCarousels: false,
+      }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(wafCalls, 1, 'WAF must stop immediately with zero retries');
+  assert.equal(wafPageCalls, 0, 'WAF must not fall through to SSR');
+});
+
+test('v1.2 parseBatchSkuInputs formats and fetchPdpBatch checkpoint/resume + 4-sheet XLSX export', async () => {
+  const dir = await makeTempDir('batch-v12-');
+  const makeProductPayload = (sku, price = 100) => ({
+    product: {
+      sku,
+      product_title: `Product ${sku}`,
+      long_description: 'Batch test product',
+      brand: 'Samsung',
+      brand_code: 'samsung',
+      category_code: 'storage',
+      offer_code: 'o1',
+      specifications: [
+        { name: 'Model Number', value: `M-${sku}` },
+        { name: 'Color', value: 'Black' },
+      ],
+      variants: [
+        {
+          variant: 'Default',
+          offers: [
+            {
+              offer_code: 'o1',
+              sku,
+              store_name: 'Seller A',
+              partner_code: 'pa',
+              price,
+              sale_price: price - 10,
+              stock: 5,
+              is_buyable: true,
+              seller_rating: 4.5,
+              seller_rating_count: 10,
+            },
+            {
+              offer_code: 'o2',
+              sku,
+              store_name: 'Seller B',
+              partner_code: 'pb',
+              price: price + 5,
+              stock: 2,
+              is_buyable: true,
+              seller_rating: 4.2,
+              seller_rating_count: 5,
+            },
+          ],
+        },
+      ],
+      product_rating: { value: 4.6, count: 100 },
+    },
+  });
+  try {
+    const txtPath = path.join(dir, 'skus.txt');
+    await fs.writeFile(
+      txtPath,
+      '# comment\n\nN1\nhttps://www.noon.com/uae-en/slug/N2/p/\nN1\n',
+      'utf8',
+    );
+    assert.deepEqual(parseBatchSkuInputs(txtPath, { fsModule: fsSync }), ['N1', 'N2']);
+
+    const csvPath = path.join(dir, 'skus.csv');
+    await fs.writeFile(csvPath, 'sku,name\nN3,SSD 3\nN4,"SSD, 4"\nN3,Dup\n', 'utf8');
+    assert.deepEqual(parseBatchSkuInputs(csvPath), ['N3', 'N4']);
+
+    const csvUrlPath = path.join(dir, 'urls.csv');
+    await fs.writeFile(
+      csvUrlPath,
+      'product_url,name\nhttps://www.noon.com/uae-en/x/N5/p/,Five\n',
+      'utf8',
+    );
+    assert.deepEqual(parseBatchSkuInputs(csvUrlPath), ['N5']);
+
+    const itemsJsonPath = path.join(dir, 'items.json');
+    await fs.writeFile(
+      itemsJsonPath,
+      JSON.stringify({ items: [{ sku: 'N6' }, { sku: 'N7' }] }),
+      'utf8',
+    );
+    assert.deepEqual(parseBatchSkuInputs(itemsJsonPath), ['N6', 'N7']);
+
+    const winnersJsonPath = path.join(dir, 'winners.json');
+    await fs.writeFile(
+      winnersJsonPath,
+      JSON.stringify({ winners: [{ sku: 'N8' }, 'N9'] }),
+      'utf8',
+    );
+    assert.deepEqual(parseBatchSkuInputs(winnersJsonPath), ['N8', 'N9']);
+
+    const bareJsonPath = path.join(dir, 'bare.json');
+    await fs.writeFile(
+      bareJsonPath,
+      JSON.stringify(['N10', { sku: 'N11' }, 'N10']),
+      'utf8',
+    );
+    assert.deepEqual(parseBatchSkuInputs(bareJsonPath), ['N10', 'N11']);
+    assert.deepEqual(parseBatchSkuInputs('N12, N13, N12'), ['N12', 'N13']);
+
+    // Non-WAF per-SKU failure is recorded and the batch continues.
+    const partialFailSession = {
+      async fetchApiJson({ url }) {
+        const match = url.match(/\/u\/-\/([^/]+)\/p\//);
+        const sku = match ? decodeURIComponent(match[1]) : url;
+        if (sku === 'N4') return { data: { product: null } };
+        return { data: makeProductPayload(sku, 90) };
+      },
+      async loadPageSnapshot() {
+        throw new Error('SSR should not be used');
+      },
+    };
+    const partialFail = await fetchPdpBatch(partialFailSession, {
+      site: 'uae-en',
+      skus: ['N4', 'N5'],
+      mode: 'api',
+      withCarousels: false,
+    });
+    assert.equal(partialFail.totalRequested, 2);
+    assert.equal(partialFail.succeededCount, 1);
+    assert.equal(partialFail.failedCount, 1);
+    assert.equal(partialFail.rows.length, 1);
+    assert.equal(partialFail.rows[0].sku, 'N5');
+    assert.equal(partialFail.errors.length, 1);
+    assert.equal(partialFail.errors[0].sku, 'N4');
+    assert.equal(partialFail.errors[0].ok, false);
+    assert.ok(partialFail.errors[0].error.includes('no product'));
+
+    const checkpointPath = path.join(dir, 'batch.checkpoint.jsonl');
+    const skus = ['N1', 'N2', 'N3'];
+    const run1Calls = [];
+    const run1Session = {
+      async fetchApiJson({ url }) {
+        const match = url.match(/\/u\/-\/([^/]+)\/p\//);
+        const sku = match ? decodeURIComponent(match[1]) : url;
+        run1Calls.push(sku);
+        if (sku === 'N2') {
+          throw new NoonToolError(
+            ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+            'blocked on N2',
+            'verify manually',
+            { status: 403 },
+          );
+        }
+        if (sku === 'N3') throw new Error('must not fetch N3 after WAF abort');
+        return { data: makeProductPayload(sku, 100) };
+      },
+      async loadPageSnapshot() {
+        throw new Error('SSR should not be used');
+      },
+    };
+    let run1Error = null;
+    try {
+      await fetchPdpBatch(run1Session, {
+        site: 'uae-en',
+        skus,
+        mode: 'api',
+        withCarousels: false,
+        checkpointPath,
+      });
+    } catch (err) {
+      run1Error = err;
+    }
+    assert.ok(run1Error instanceof NoonToolError);
+    assert.equal(run1Error.code, ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED);
+    assert.deepEqual(run1Calls, ['N1', 'N2']);
+    const partial = run1Error.details.partialResult;
+    assert.equal(partial.stoppedByWaf, true);
+    assert.equal(partial.completedCount, 1);
+    assert.deepEqual(partial.remainingSkus, ['N2', 'N3']);
+    assert.equal(partial.rows.length, 1);
+    assert.equal(partial.rows[0].sku, 'N1');
+    assert.equal(partial.checkpointPath, checkpointPath);
+    const checkpointLines1 = (await fs.readFile(checkpointPath, 'utf8'))
+      .trim()
+      .split(/\r?\n/);
+    assert.equal(checkpointLines1.length, 1);
+    const checkpointEntry1 = JSON.parse(checkpointLines1[0]);
+    assert.equal(checkpointEntry1.sku, 'N1');
+    assert.equal(checkpointEntry1.ok, true);
+    assert.equal(checkpointEntry1.row.sku, 'N1');
+    assert.equal(checkpointEntry1.error, null);
+
+    const run2Calls = [];
+    const run2Session = {
+      async fetchApiJson({ url }) {
+        const match = url.match(/\/u\/-\/([^/]+)\/p\//);
+        const sku = match ? decodeURIComponent(match[1]) : url;
+        run2Calls.push(sku);
+        if (sku === 'N1') throw new Error('N1 must be skipped via checkpoint resume');
+        return { data: makeProductPayload(sku, 120) };
+      },
+      async loadPageSnapshot() {
+        throw new Error('SSR should not be used');
+      },
+    };
+    const run2 = await fetchPdpBatch(run2Session, {
+      site: 'uae-en',
+      skus,
+      mode: 'api',
+      withCarousels: false,
+      checkpointPath,
+    });
+    assert.deepEqual(run2Calls, ['N2', 'N3']);
+    assert.equal(run2.totalRequested, 3);
+    assert.equal(run2.resumedCount, 1);
+    assert.equal(run2.fetchedCount, 2);
+    assert.equal(run2.succeededCount, 2);
+    assert.equal(run2.failedCount, 0);
+    assert.deepEqual(run2.rows.map((row) => row.sku), ['N1', 'N2', 'N3']);
+    const rowN2 = run2.rows.find((row) => row.sku === 'N2');
+    assert.equal(rowN2.data_source, 'catalog_v3_pdp_api');
+    assert.equal(rowN2.site, 'uae-en');
+    assert.equal(rowN2.currency, 'AED');
+    assert.equal(rowN2.brand, 'Samsung');
+    assert.equal(rowN2.brand_code, 'samsung');
+    assert.equal(rowN2.name, 'Product N2');
+    assert.equal(rowN2.model, 'M-N2');
+    assert.equal(rowN2.color, 'Black');
+    assert.equal(rowN2.category_code, 'storage');
+    assert.equal(rowN2.price, 120);
+    assert.equal(rowN2.sale_price, 110);
+    assert.equal(rowN2.effective_price, 110);
+    assert.equal(rowN2.stock, 5);
+    assert.equal(rowN2.seller_name, 'Seller A');
+    assert.equal(rowN2.total_offers_count, 2);
+    assert.equal(rowN2.other_offers_count, 1);
+    assert.equal(rowN2.min_offer_price, 110);
+    assert.equal(rowN2.max_offer_price, 125);
+    assert.equal(rowN2.all_sellers, 'Seller A; Seller B');
+    assert.equal(rowN2.rating_value, 4.6);
+    assert.equal(rowN2.rating_count, 100);
+    assert.equal(rowN2.earliest_review_date, null);
+    assert.equal(rowN2.spec_count, 2);
+    assert.deepEqual(JSON.parse(rowN2.specifications_json), {
+      'Model Number': 'M-N2',
+      Color: 'Black',
+    });
+    assert.ok(rowN2.pdp_url.includes('/uae-en/-/N2/p/'));
+    assert.ok(
+      run2.specRows.some(
+        (spec) =>
+          spec.sku === 'N2' &&
+          spec.name === 'Product N2' &&
+          spec.spec_name === 'Model Number' &&
+          spec.spec_value === 'M-N2',
+      ),
+    );
+    assert.ok(
+      run2.offerRows.some(
+        (offer) =>
+          offer.sku === 'N2' &&
+          offer.offer_code === 'o1' &&
+          offer.store_name === 'Seller A' &&
+          offer.partner_code === 'pa' &&
+          offer.effective_price === 110 &&
+          offer.is_express === false &&
+          offer.seller_rating === 4.5 &&
+          offer.seller_rating_count === 10,
+      ),
+    );
+    const checkpointLines2 = (await fs.readFile(checkpointPath, 'utf8'))
+      .trim()
+      .split(/\r?\n/);
+    assert.equal(checkpointLines2.length, 3);
+
+    const xlsxPath = path.join(dir, 'batch.xlsx');
+    await exportDataToFile(xlsxPath, run2.rows, {
+      format: 'xlsx',
+      sheetName: 'Products',
+      extraSheets: [
+        { name: 'Specifications', rows: run2.specRows },
+        { name: 'Offers', rows: run2.offerRows },
+      ],
+      meta: {
+        command: 'pdp batch',
+        site: 'uae-en',
+        currency: 'AED',
+        sweepSorts: false,
+        coveragePct: null,
+        coverageNote: null,
+      },
+    });
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(xlsxPath);
+    assert.deepEqual(workbook.worksheets.map((sheet) => sheet.name), [
+      'Products',
+      'Specifications',
+      'Offers',
+      'Meta',
+    ]);
+    assert.equal(workbook.getWorksheet('Products').rowCount, 4);
+    assert.equal(workbook.getWorksheet('Specifications').rowCount, 7);
+    assert.equal(workbook.getWorksheet('Offers').rowCount, 7);
+    const metaSheet = workbook.getWorksheet('Meta');
+    assert.equal(metaSheet.getRow(1).getCell(1).value, 'field');
+    assert.equal(metaSheet.getRow(1).getCell(2).value, 'value');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

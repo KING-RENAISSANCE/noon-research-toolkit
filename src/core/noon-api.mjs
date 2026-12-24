@@ -2,6 +2,9 @@
 // catalog/search, suggestions, desktop-navigation, PDP JSON-LD + carousels, reviews + AI summary.
 // Pure JSON processing: never console.log.
 
+import fsSync from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import path from 'node:path';
 import {
   SITES,
   resolveSite,
@@ -11,13 +14,19 @@ import {
   parseSearchInput,
 } from './site-registry.mjs';
 import { ERROR_CODES, NoonToolError } from './errors.mjs';
-import { dedupeProducts, applyCanonicalBrands } from './analytics.mjs';
+import {
+  dedupeProducts,
+  applyCanonicalBrands,
+  annotateSharedReviewPools,
+  productKey,
+} from './analytics.mjs';
 
 export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'captured_at_utc',
   'site',
   'page',
   'rank_on_page',
+  'matched_sorts',
   'is_sponsored',
   'sku',
   'catalog_sku',
@@ -25,6 +34,7 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'offer_code',
   'brand',
   'brand_canonical',
+  'brand_source',
   'brand_code',
   'name',
   'price',
@@ -38,18 +48,23 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'delivery_eta',
   'rating_value',
   'rating_count',
+  'suspected_shared_review_pool',
+  'review_pool_key',
+  'review_pool_sku_count',
   'best_seller_rank',
   'bsr_numeric',
   'bsr_category',
   'is_bestseller',
   'stock',
   'low_stock_nudge',
+  'is_selling_fast',
   'seller_name',
   'seller_rating',
   'seller_positive_pct',
   'seller_rating_count',
   'deal_tag',
   'badges_or_nudges',
+  'plp_specifications',
   'product_url',
   'image_url',
 ]);
@@ -83,6 +98,66 @@ function stripHtml(text) {
   if (typeof text !== 'string') return text ?? null;
   const stripped = text.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
   return stripped || null;
+}
+
+export function extractBrandFacetMap(facets) {
+  const map = new Map();
+  if (!Array.isArray(facets)) return map;
+  for (const facet of facets) {
+    if (!isPlainObject(facet)) continue;
+    if (String(facet.code ?? '').trim().toLowerCase() !== 'brand') continue;
+    const entries = Array.isArray(facet.data)
+      ? facet.data
+      : Array.isArray(facet.values)
+        ? facet.values
+        : Array.isArray(facet.entries)
+          ? facet.entries
+          : [];
+    for (const entry of entries) {
+      if (!isPlainObject(entry)) continue;
+      const code = String(entry.code ?? '').trim();
+      const name = String(entry.name ?? '').trim();
+      if (!code || !name) continue;
+      map.set(code.toLowerCase(), name);
+    }
+  }
+  return map;
+}
+
+function isSellingFastHit(source) {
+  if (source.is_selling_fast === true) return true;
+  if (!Array.isArray(source.nudges)) return false;
+  for (const nudge of source.nudges) {
+    if (nudge && typeof nudge === 'object' && String(nudge.code ?? '').toLowerCase() === 'selling_fast') {
+      return true;
+    }
+    const text = typeof nudge === 'string' ? nudge : nudge?.text;
+    if (typeof text === 'string' && /selling\s*(?:out\s*)?fast/i.test(text)) return true;
+  }
+  return false;
+}
+
+function normalizePlpSpecifications(value) {
+  if (!isPlainObject(value)) return null;
+  const keys = Object.keys(value);
+  if (!keys.length) return null;
+  const cleaned = {};
+  for (const rawKey of keys) {
+    const key = String(rawKey).trim();
+    if (!key) continue;
+    const rawValue = value[rawKey];
+    let cleanedValue;
+    if (typeof rawValue === 'string') {
+      cleanedValue = stripHtml(rawValue);
+    } else if (rawValue === undefined || rawValue === null) {
+      cleanedValue = null;
+    } else {
+      cleanedValue = rawValue;
+    }
+    if (cleanedValue === null || cleanedValue === '') continue;
+    cleaned[key] = cleanedValue;
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : null;
 }
 
 export function parseBsrInfo(hit) {
@@ -289,19 +364,33 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     toNumberOrNull(source.seller?.rating_count);
   const { fulfillmentType, isExpress } = normalizeFulfillment(source);
   const isSponsored = Boolean(source.is_ad || source.is_sponsored || source.isSponsored || source.sponsored);
+  const rawBrand =
+    source.brand === null || source.brand === undefined ? '' : String(source.brand).trim();
+  const brandCode =
+    source.brand_code === null || source.brand_code === undefined
+      ? ''
+      : String(source.brand_code).trim();
+  let brandSource = 'unknown';
+  if (rawBrand) brandSource = 'brand';
+  else if (brandCode.toLowerCase() === 'generic') brandSource = 'generic';
+  else if (brandCode) brandSource = 'brand_code';
+  const plpSpecifications = normalizePlpSpecifications(source.plp_specifications);
+  const sellingFast = isSellingFastHit(source);
 
   const row = {
     captured_at_utc: capturedAtUtc || new Date().toISOString(),
     site: siteConfig.site,
     page: page ?? null,
     rank_on_page: rankOnPage ?? null,
+    matched_sorts: source.matched_sorts ?? null,
     is_sponsored: isSponsored,
     sku,
     catalog_sku: catalogSku,
     sku_config: source.sku_config ?? null,
     offer_code: source.offer_code ?? source.offerCode ?? null,
     brand: source.brand ?? null,
-    brand_canonical: source.brand ? String(source.brand).trim() : null,
+    brand_canonical: rawBrand || null,
+    brand_source: brandSource,
     brand_code: source.brand_code ?? source.brandCode ?? null,
     name: source.name || source.product_title || source.title || null,
     price,
@@ -315,18 +404,23 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     delivery_eta: extractDeliveryEta(source),
     rating_value: ratingValue,
     rating_count: ratingCount,
+    suspected_shared_review_pool: false,
+    review_pool_key: null,
+    review_pool_sku_count: null,
     best_seller_rank: bsr.best_seller_rank,
     bsr_numeric: bsr.bsr_numeric,
     bsr_category: bsr.bsr_category,
     is_bestseller: Boolean(source.is_bestseller ?? source.isBestseller),
     stock,
     low_stock_nudge: lowStockNudge,
+    is_selling_fast: sellingFast,
     seller_name: sellerName,
     seller_rating: sellerRating,
     seller_positive_pct: sellerPositivePct,
     seller_rating_count: sellerRatingCount,
     deal_tag: dealTag,
     badges_or_nudges: buildBadgesOrNudges(source, dealTag, lowStockNudge),
+    plp_specifications: plpSpecifications,
     product_url: buildProductUrl(source, siteConfig, sku),
     image_url: source.image_url || source.imageUrl || (Array.isArray(source.image_urls) ? source.image_urls[0] : null) || null,
   };
@@ -343,6 +437,50 @@ const SORT_MAP = {
   rating: { by: 'rating', dir: 'desc' },
   new_arrivals: { by: 'new_arrivals', dir: 'desc' },
 };
+
+export const DEFAULT_SWEEP_SORTS = Object.freeze([
+  'popularity',
+  'price_asc',
+  'price_desc',
+  'new_arrivals',
+]);
+
+export function parseSortList(sortsInput) {
+  let rawItems;
+  if (Array.isArray(sortsInput)) {
+    rawItems = sortsInput;
+  } else if (typeof sortsInput === 'string') {
+    rawItems = sortsInput.split(',');
+  } else if (sortsInput === undefined || sortsInput === null) {
+    rawItems = [];
+  } else {
+    rawItems = [sortsInput];
+  }
+  const keys = [];
+  const seen = new Set();
+  for (const raw of rawItems) {
+    const key = String(raw ?? '').trim().toLowerCase();
+    if (!key) continue;
+    if (!Object.prototype.hasOwnProperty.call(SORT_MAP, key)) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Unknown sort key "${raw}" in --sorts. Supported sorts: ${Object.keys(SORT_MAP).join(', ')}.`,
+        `Use a comma-separated list of: ${Object.keys(SORT_MAP).join(', ')}.`,
+      );
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    keys.push(key);
+  }
+  if (!keys.length) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      'At least one sort key is required for --sorts.',
+      `Use a comma-separated list of: ${Object.keys(SORT_MAP).join(', ')}.`,
+    );
+  }
+  return keys;
+}
 
 const FULFILLMENT_VALUES = new Set(['all', 'rocket', 'express', 'global']);
 const NEW_ARRIVALS_VALUES = new Set(['7_days', '30_days', '60_days']);
@@ -627,67 +765,128 @@ async function collectCatalog(session, options, isSearch) {
     ? compileTitleRegex(options.titleExclude, '--title-exclude')
     : null;
   const capturedAtUtc = new Date().toISOString();
+  const sortsProvided =
+    options.sorts !== undefined &&
+    options.sorts !== null &&
+    options.sorts !== '' &&
+    !(Array.isArray(options.sorts) && options.sorts.length === 0);
+  let sortsToRun;
+  if (options.sweepSorts || sortsProvided) {
+    sortsToRun = sortsProvided ? parseSortList(options.sorts) : [...DEFAULT_SWEEP_SORTS];
+  } else {
+    sortsToRun = [String(options.sort || 'popularity').trim().toLowerCase() || 'popularity'];
+  }
+  const sweepSorts = sortsToRun.length > 1;
   const rawItems = [];
   let facets = [];
   let breadcrumbs = [];
+  const brandFacetMap = new Map();
   let nbHits = null;
   let nbPages = null;
   let hitsPerPage = null;
   let firstPageHitCount = 0;
   let pagesFetched = 0;
-  let lastPayload = null;
+  const perSliceStats = [];
+  const matchedSortsBySku = new Map();
+  const skuKeyOf = (item) => item?.sku || item?.catalog_sku || item?.offer_code || productKey(item) || '';
 
-  for (let page = 1; page <= pages; page += 1) {
-    if (nbPages !== null && page > nbPages) break;
-    const url = buildCatalogApiUrl({
-      site: siteConfig.site,
-      slugOrSearch: isSearch ? rawQuery : targetKey,
-      isSearch,
-      page,
-      fulfillment: options.fulfillment ?? 'all',
-      sort: options.sort,
-      newArrivals: options.newArrivals,
-      priceDrop: options.priceDrop,
-      brand: options.brand,
-      partner: options.partner,
-      query: isSearch ? rawQuery : undefined,
-    });
-    const response = await session.fetchApiJson({
-      site: siteConfig.site,
-      url,
-      method: 'GET',
-      headers: { 'x-locale': siteConfig.locale, 'x-mp-country': siteConfig.country },
-    });
-    const payload = response.data || {};
-    lastPayload = payload;
-    pagesFetched += 1;
-    const hits = extractHits(payload);
-    const pagination = extractPagination(payload);
-    if (pagination.nbHits !== null) nbHits = pagination.nbHits;
-    if (pagination.nbPages !== null) nbPages = pagination.nbPages;
-    if (pagination.hitsPerPage !== null) hitsPerPage = pagination.hitsPerPage;
-    if (page === 1) firstPageHitCount = hits.length;
-    if (Array.isArray(payload.facets) && payload.facets.length) facets = payload.facets;
-    if (Array.isArray(payload.breadcrumbs) && payload.breadcrumbs.length) breadcrumbs = payload.breadcrumbs;
-    hits.forEach((hit, index) => {
-      rawItems.push(
-        normalizeCatalogHit(hit, {
+  for (const sortKey of sortsToRun) {
+    let sliceNbHits = null;
+    let sliceNbPages = null;
+    let slicePagesFetched = 0;
+    let sliceRawRows = 0;
+    const sliceOrganicSkus = new Set();
+    for (let page = 1; page <= pages; page += 1) {
+      if (sliceNbPages !== null && page > sliceNbPages) break;
+      const url = buildCatalogApiUrl({
+        site: siteConfig.site,
+        slugOrSearch: isSearch ? rawQuery : targetKey,
+        isSearch,
+        page,
+        fulfillment: options.fulfillment ?? 'all',
+        sort: sortKey,
+        newArrivals: options.newArrivals,
+        priceDrop: options.priceDrop,
+        brand: options.brand,
+        partner: options.partner,
+        query: isSearch ? rawQuery : undefined,
+      });
+      const response = await session.fetchApiJson({
+        site: siteConfig.site,
+        url,
+        method: 'GET',
+        headers: { 'x-locale': siteConfig.locale, 'x-mp-country': siteConfig.country },
+      });
+      const payload = response.data || {};
+      pagesFetched += 1;
+      slicePagesFetched += 1;
+      const hits = extractHits(payload);
+      const pagination = extractPagination(payload);
+      if (pagination.nbHits !== null) {
+        sliceNbHits = pagination.nbHits;
+        if (nbHits === null || pagination.nbHits > nbHits) nbHits = pagination.nbHits;
+      }
+      if (pagination.nbPages !== null) {
+        sliceNbPages = pagination.nbPages;
+        if (nbPages === null || pagination.nbPages > nbPages) nbPages = pagination.nbPages;
+      }
+      if (pagination.hitsPerPage !== null && hitsPerPage === null) {
+        hitsPerPage = pagination.hitsPerPage;
+      }
+      if (pagesFetched === 1) firstPageHitCount = hits.length;
+      if (Array.isArray(payload.facets) && payload.facets.length) {
+        facets = payload.facets;
+        const sliceBrandMap = extractBrandFacetMap(payload.facets);
+        for (const [brandKey, brandName] of sliceBrandMap.entries()) {
+          if (!brandFacetMap.has(brandKey)) brandFacetMap.set(brandKey, brandName);
+        }
+      }
+      if (Array.isArray(payload.breadcrumbs) && payload.breadcrumbs.length) {
+        breadcrumbs = payload.breadcrumbs;
+      }
+      hits.forEach((hit, index) => {
+        const normalized = normalizeCatalogHit(hit, {
           site: siteConfig.site,
           currency: siteConfig.currency,
           page,
           rankOnPage: index + 1,
           capturedAtUtc,
-        }),
-      );
-    });
+        });
+        rawItems.push(normalized);
+        sliceRawRows += 1;
+        const key = skuKeyOf(normalized);
+        if (!normalized.is_sponsored && key) sliceOrganicSkus.add(key);
+        if (sweepSorts && key) {
+          if (!matchedSortsBySku.has(key)) matchedSortsBySku.set(key, new Set());
+          matchedSortsBySku.get(key).add(sortKey);
+        }
+      });
+    }
+    if (sweepSorts) {
+      perSliceStats.push({
+        sort: sortKey,
+        pagesFetched: slicePagesFetched,
+        rawRows: sliceRawRows,
+        organicUniqueSkus: sliceOrganicSkus.size,
+        nbHits: sliceNbHits,
+        nbPages: sliceNbPages,
+      });
+    }
   }
 
-  applyCanonicalBrands(rawItems);
+  applyCanonicalBrands(rawItems, { brandFacetMap });
 
   const rawRowCount = rawItems.length;
   const adCount = rawItems.filter((item) => item.is_sponsored).length;
   const organicRawCount = rawRowCount - adCount;
   const adSharePct = rawRowCount > 0 ? Math.round((adCount / rawRowCount) * 10000) / 100 : 0;
+  const organicUniqueSkuSet = new Set(
+    rawItems
+      .filter((item) => !item.is_sponsored)
+      .map((item) => skuKeyOf(item))
+      .filter(Boolean),
+  );
+  const organicUniqueBeforeFilter = organicUniqueSkuSet.size;
   const effectivePerPage = hitsPerPage || firstPageHitCount || 50;
   const pagesCapped = Boolean(
     nbPages !== null && nbHits !== null && nbPages > 0 && nbHits > nbPages * effectivePerPage,
@@ -697,10 +896,17 @@ async function collectCatalog(session, options, isSearch) {
   const shouldExcludeAds = Boolean(options.excludeAds);
   let items = rawItems;
   let duplicateCount = 0;
-  if (shouldDedupe || shouldExcludeAds) {
+  if (sweepSorts || shouldDedupe || shouldExcludeAds) {
     const result = dedupeProducts(rawItems, { excludeAds: shouldExcludeAds });
     items = result.items;
     duplicateCount = result.duplicateCount;
+    if (sweepSorts) {
+      for (const item of items) {
+        const key = skuKeyOf(item);
+        const matched = key ? matchedSortsBySku.get(key) : null;
+        item.matched_sorts = matched && matched.size ? Array.from(matched).join(',') : null;
+      }
+    }
   }
   const preFilterCount = items.length;
   if (titleIncludeRe || titleExcludeRe) {
@@ -717,6 +923,26 @@ async function collectCatalog(session, options, isSearch) {
       ? Math.round((items.length / preFilterCount) * 10000) / 100
       : null;
   const uniqueSkuCount = new Set(items.map((item) => item.sku || item.offer_code).filter(Boolean)).size;
+  const sharedPoolStats = annotateSharedReviewPools(items);
+  const coveragePct =
+    nbHits !== null && nbHits > 0
+      ? Math.min(100, Math.round((organicUniqueBeforeFilter / nbHits) * 10000) / 100)
+      : null;
+  const cappedByPages = Boolean(
+    nbHits !== null &&
+      organicUniqueBeforeFilter < nbHits &&
+      pagesFetched >= (nbPages || 10),
+  );
+  let coverageNote = null;
+  if (pagesCapped || cappedByPages) {
+    if (sweepSorts) {
+      if (nbHits !== null && organicUniqueBeforeFilter < nbHits) {
+        coverageNote = `Multi-sort sweep (${sortsToRun.join(',')}) captured ${organicUniqueBeforeFilter}/${nbHits} unique organic SKUs (${coveragePct}% coverage).`;
+      }
+    } else {
+      coverageNote = `Partial sample: captured ${organicUniqueBeforeFilter}/${nbHits} organic SKUs (${coveragePct}% coverage; search/category capped at ${nbPages} pages). Use --sweep-sorts to merge multiple sort slices for broader coverage.`;
+    }
+  }
 
   return {
     site: siteConfig.site,
@@ -744,8 +970,16 @@ async function collectCatalog(session, options, isSearch) {
     excludeAds: shouldExcludeAds,
     dedupe: shouldDedupe,
     fulfillment: options.fulfillment ?? 'all',
+    coveragePct,
+    coverageNote,
+    organicUniqueBeforeFilter,
+    sweepSorts,
+    sortsFetched: sortsToRun,
+    perSliceStats: sweepSorts ? perSliceStats : null,
+    sharedReviewPoolGroupCount: sharedPoolStats.sharedReviewPoolGroupCount,
+    sharedReviewPoolSkuCount: sharedPoolStats.sharedReviewPoolSkuCount,
     filters: {
-      sort: options.sort || 'popularity',
+      sort: options.sort || sortsToRun[0] || 'popularity',
       newArrivals: options.newArrivals || null,
       priceDrop: options.priceDrop || null,
       brand: options.brand || null,
@@ -928,72 +1162,18 @@ function extractCategoryPaths(ldNodes, siteConfig) {
   return paths.sort((a, b) => b.split('/').length - a.split('/').length);
 }
 
-export async function fetchPdp(session, { site, skuOrUrl } = {}) {
-  const normalizedSku = normalizeSkuInput(skuOrUrl);
-  const siteKey = site || normalizedSku.inferredSite || undefined;
-  const siteConfig = resolveSite(siteKey);
-  const sku = normalizedSku.sku;
-  const pdpUrl =
-    normalizedSku.pdpUrl ||
-    `https://www.noon.com/${siteConfig.urlPrefix}/-/${encodeURIComponent(sku)}/p/`;
-  const snapshot = await session.loadPageSnapshot({
-    site: siteConfig.site,
-    url: pdpUrl,
-  });
-  const ldNodes = flattenLdJson(snapshot.ldJson);
-  const productNode =
-    ldNodes.find((node) => String(node['@type']).toLowerCase() === 'product') || null;
-  const offerNodeRaw = productNode?.offers;
-  const offerNode = Array.isArray(offerNodeRaw) ? offerNodeRaw[0] : offerNodeRaw || {};
-  const aggregateRating = productNode?.aggregateRating || {};
-  const brandName = isPlainObject(productNode?.brand)
-    ? productNode.brand.name
-    : productNode?.brand || null;
-  const manufacturer = isPlainObject(productNode?.manufacturer)
-    ? productNode.manufacturer.name
-    : productNode?.manufacturer || null;
-  const specifications = {};
-  if (Array.isArray(productNode?.additionalProperty)) {
-    for (const prop of productNode.additionalProperty) {
-      if (prop && prop.name !== undefined) {
-        specifications[prop.name] = prop.value ?? null;
-      }
-    }
-  }
-  const earliestReviewDate = extractEarliestReviewDate(ldNodes);
-
-  let carousels = {
+function emptyCarousels() {
+  return {
     same_brand: [],
     other_brands: [],
     sponsored: [],
     vertical_sponsored: [],
   };
-  let dealExpires = [];
-  const categoryPaths = extractCategoryPaths(ldNodes, siteConfig);
-  const carouselBody = {
-    event: 'page-detail',
-    sku,
-    skuConfig: productNode?.skuConfig || sku,
-    pageSize: 50,
-    rawQuery: 'ps=true',
-  };
-  if (brandName) {
-    carouselBody.brandCode = String(brandName).toLowerCase().replace(/[^a-z0-9]+/g, '');
-  }
-  if (categoryPaths.length) {
-    carouselBody.categories = [categoryPaths[0]];
-  }
-  if (toNumberOrNull(offerNode?.price) !== null) {
-    carouselBody.price = toNumberOrNull(offerNode.price);
-  }
-  if (isPlainObject(productNode?.offers) && productNode.offers.url) {
-    try {
-      const offerCode = new URL(productNode.offers.url).searchParams.get('o');
-      if (offerCode) carouselBody.offerCode = offerCode;
-    } catch {
-      // ignore malformed offer URL
-    }
-  }
+}
+
+async function fetchPdpCarousels(session, { siteConfig, carouselBody }) {
+  const carousels = emptyCarousels();
+  const dealExpires = [];
   try {
     const carouselResponse = await session.fetchApiJson({
       site: siteConfig.site,
@@ -1026,10 +1206,401 @@ export async function fetchPdp(session, { site, skuOrUrl } = {}) {
     }
   } catch (err) {
     if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) throw err;
-    // Carousels are supplementary; keep JSON-LD PDP data when discovery API fails.
+    // Carousels are supplementary; keep PDP data when discovery API fails.
+  }
+  return { carousels, dealExpires };
+}
+
+function normalizeApiOffer(offer, variant, product) {
+  const raw = isPlainObject(offer) ? offer : {};
+  const sellerLab = isPlainObject(raw.partner_ratings_sellerlab) ? raw.partner_ratings_sellerlab : {};
+  const price = toNumberOrNull(firstDefined(raw, ['price', 'regular_price', 'list_price']));
+  const salePrice = toNumberOrNull(firstDefined(raw, ['sale_price', 'salePrice', 'offer_price']));
+  const effectivePrice =
+    toNumberOrNull(firstDefined(raw, ['effective_price', 'effectivePrice'])) ??
+    salePrice ??
+    price ??
+    null;
+  const stock = toNumberOrNull(
+    firstDefined(raw, ['stock', 'stock_quantity', 'inventory', 'quantity', 'stock_minimum_quantity']),
+  );
+  const { fulfillmentType, isExpress } = normalizeFulfillment(raw);
+  const storeName =
+    raw.store_name ||
+    raw.storeName ||
+    raw.seller_name ||
+    raw.sellerName ||
+    (isPlainObject(raw.seller) ? raw.seller.name || raw.seller.store_name : null) ||
+    null;
+  const sellerRating =
+    toNumberOrNull(firstDefined(raw, ['seller_rating', 'sellerRating', 'partner_rating'])) ??
+    toNumberOrNull(sellerLab.partner_rating) ??
+    toNumberOrNull(raw.seller?.rating);
+  const sellerPositivePct =
+    toNumberOrNull(firstDefined(raw, ['seller_positive_pct', 'positive_seller_rating', 'sellerPositivePct'])) ??
+    toNumberOrNull(sellerLab.positive_seller_rating);
+  const sellerRatingCount =
+    toNumberOrNull(firstDefined(raw, ['seller_rating_count', 'num_of_rating', 'sellerRatingCount'])) ??
+    toNumberOrNull(sellerLab.num_of_rating);
+  let isBuyable;
+  if (typeof raw.is_buyable === 'boolean') isBuyable = raw.is_buyable;
+  else if (typeof raw.isBuyable === 'boolean') isBuyable = raw.isBuyable;
+  else if (typeof raw.buyable === 'boolean') isBuyable = raw.buyable;
+  else isBuyable = stock !== null ? stock > 0 : false;
+  return {
+    offer_code: raw.offer_code ?? raw.offerCode ?? null,
+    sku: raw.sku ?? product?.sku ?? null,
+    sku_config:
+      raw.sku_config ?? raw.skuConfig ?? variant?.sku_config ?? variant?.skuConfig ?? null,
+    variant: variant?.variant ?? null,
+    store_name: storeName,
+    partner_code: raw.partner_code ?? raw.partnerCode ?? raw.seller_code ?? raw.sellerCode ?? null,
+    price,
+    sale_price: salePrice,
+    effective_price: effectivePrice,
+    stock,
+    is_express: isExpress,
+    fulfillment_type: fulfillmentType,
+    delivery_eta: extractDeliveryEta(raw),
+    warranty: raw.warranty ?? raw.warranty_text ?? raw.warrantyText ?? null,
+    seller_rating: sellerRating,
+    seller_positive_pct: sellerPositivePct,
+    seller_rating_count: sellerRatingCount,
+    is_buyable: isBuyable,
+    is_bestseller: Boolean(raw.is_bestseller ?? raw.isBestseller ?? raw.best_seller ?? false),
+    nudges: Array.isArray(raw.nudges) ? raw.nudges : [],
+  };
+}
+
+function extractApiBreadcrumbs(product) {
+  for (const key of ['breadcrumbs', 'breadCrumbs', 'bread_crumbs', 'breadcrumb']) {
+    if (Array.isArray(product[key])) return product[key];
+  }
+  if (isPlainObject(product.category) && Array.isArray(product.category.breadcrumbs)) {
+    return product.category.breadcrumbs;
+  }
+  return [];
+}
+
+function extractApiFbtOffers(product) {
+  let list = [];
+  for (const key of ['fbt_offers', 'fbtOffers', 'frequently_bought_together', 'fbt', 'bought_together']) {
+    const value = product[key];
+    if (Array.isArray(value)) {
+      list = value;
+      break;
+    }
+    if (isPlainObject(value) && Array.isArray(value.offers)) {
+      list = value.offers;
+      break;
+    }
+    if (isPlainObject(value) && Array.isArray(value.products)) {
+      list = value.products;
+      break;
+    }
+  }
+  return list
+    .map((item) => {
+      if (!isPlainObject(item)) return null;
+      const sku = item.sku ?? item.offer?.sku ?? item.product_sku ?? item.productSku ?? null;
+      const url =
+        item.url ??
+        item.pdp_url ??
+        item.product_url ??
+        item.pdpUrl ??
+        item.productUrl ??
+        item.link ??
+        null;
+      const imageUrl =
+        item.image_url ??
+        item.imageUrl ??
+        (Array.isArray(item.image_urls) ? item.image_urls[0] : null) ??
+        null;
+      return { sku, url, image_url: imageUrl };
+    })
+    .filter(Boolean);
+}
+
+function extractApiImages(product) {
+  if (Array.isArray(product.images)) return product.images;
+  if (Array.isArray(product.image_urls)) return product.image_urls;
+  if (typeof product.image_url === 'string' && product.image_url) return [product.image_url];
+  if (Array.isArray(product.image)) return product.image;
+  if (typeof product.image === 'string' && product.image) return [product.image];
+  return [];
+}
+
+export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {}) {
+  const p = isPlainObject(payload?.product) ? payload.product : null;
+  if (!p) return null;
+  const config = siteConfig || resolveSite(undefined);
+  const specifications = {};
+  if (Array.isArray(p.specifications)) {
+    for (const spec of p.specifications) {
+      if (isPlainObject(spec) && spec.name !== undefined) {
+        specifications[spec.name] = spec.value ?? null;
+      }
+    }
+  }
+  const allOffers = [];
+  if (Array.isArray(p.variants)) {
+    for (const variant of p.variants) {
+      if (!isPlainObject(variant)) continue;
+      const offers = Array.isArray(variant.offers) ? variant.offers : [];
+      for (const offer of offers) {
+        allOffers.push(normalizeApiOffer(offer, variant, p));
+      }
+    }
+  }
+  let primaryOffer =
+    allOffers.find(
+      (offer) =>
+        offer.offer_code &&
+        p.offer_code !== undefined &&
+        p.offer_code !== null &&
+        String(offer.offer_code) === String(p.offer_code),
+    ) ||
+    allOffers[0] ||
+    {};
+  const offerPrices = allOffers
+    .map((offer) => offer.effective_price)
+    .filter((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))
+    .map((value) => Number(value));
+  const minOfferPrice = offerPrices.length ? Math.min(...offerPrices) : null;
+  const maxOfferPrice = offerPrices.length ? Math.max(...offerPrices) : null;
+  const totalOffersCount = allOffers.length;
+  const otherOffersCount = Math.max(0, allOffers.length - 1);
+  const model =
+    specifications['Model Number'] ||
+    specifications['Model Name'] ||
+    p.model_number ||
+    p.modelNumber ||
+    null;
+  const color = specifications['Color'] || specifications['Colour'] || null;
+  const title = p.product_title || p.title || p.name || null;
+  const name = p.product_title || p.name || p.title || null;
+  const ratingSource = isPlainObject(p.rating)
+    ? p.rating
+    : isPlainObject(p.product_rating)
+      ? p.product_rating
+      : {};
+  const ratingValue =
+    toNumberOrNull(firstDefined(p, ['rating_value', 'ratingValue'])) ??
+    toNumberOrNull(ratingSource.value ?? ratingSource.ratingValue);
+  const ratingCount =
+    toNumberOrNull(firstDefined(p, ['rating_count', 'ratingCount'])) ??
+    toNumberOrNull(ratingSource.count ?? ratingSource.reviewCount);
+  const resolvedSku = p.sku || sku || null;
+  const resolvedPdpUrl =
+    pdpUrl ||
+    (resolvedSku
+      ? `https://www.noon.com/${config.urlPrefix}/-/${encodeURIComponent(resolvedSku)}/p/`
+      : null);
+  const primaryPrice = primaryOffer.price ?? null;
+  const primarySalePrice = primaryOffer.sale_price ?? null;
+  const primaryEffectivePrice =
+    primaryOffer.effective_price ?? primarySalePrice ?? primaryPrice ?? null;
+  return {
+    dataSource: 'catalog_v3_pdp_api',
+    site: config.site,
+    currency: p.currency || config.currency,
+    sku: resolvedSku,
+    pdpUrl: resolvedPdpUrl,
+    url: resolvedPdpUrl,
+    title,
+    name,
+    description: p.long_description || p.description || null,
+    featureBullets: Array.isArray(p.feature_bullets) ? p.feature_bullets : [],
+    brand: p.brand || null,
+    brandCode: p.brand_code || p.brandCode || null,
+    categoryCode: p.category_code || p.categoryCode || null,
+    breadcrumbs: extractApiBreadcrumbs(p),
+    manufacturer: null,
+    model,
+    color,
+    images: extractApiImages(p),
+    specifications,
+    offers: {
+      price: primaryPrice,
+      salePrice: primarySalePrice,
+      effectivePrice: primaryEffectivePrice,
+      listPrice: primaryPrice,
+      currency: p.currency || config.currency,
+      seller: primaryOffer.store_name ?? null,
+      offerCode: primaryOffer.offer_code ?? p.offer_code ?? null,
+      stock: primaryOffer.stock ?? null,
+      deliveryEta: primaryOffer.delivery_eta ?? null,
+      warranty: primaryOffer.warranty ?? null,
+      offerCount: totalOffersCount,
+      minOfferPrice,
+      maxOfferPrice,
+      validFrom: null,
+      priceValidUntil: null,
+      availability: primaryOffer.is_buyable ? 'https://schema.org/InStock' : null,
+    },
+    allOffers,
+    totalOffersCount,
+    otherOffersCount,
+    otherOffersText: otherOffersCount > 0 ? `${otherOffersCount} offers from other sellers` : null,
+    rating: {
+      value: ratingValue,
+      count: ratingCount,
+      best: 5,
+    },
+    groups: Array.isArray(p.groups) ? p.groups : [],
+    fbtOffers: extractApiFbtOffers(p),
+    bestSeller: p.best_seller ?? null,
+    aiOverview: p.ai_overview ?? null,
+    earliestReviewDate: null,
+    carousels: emptyCarousels(),
+    dealExpires: [],
+    capturedNetworkCount: 1,
+  };
+}
+
+function buildApiCarouselBody(product, sku, pdp) {
+  const p = isPlainObject(product) ? product : {};
+  const body = {
+    event: 'page-detail',
+    sku,
+    skuConfig: p.sku_config || p.skuConfig || p.sku || sku,
+    pageSize: 50,
+    rawQuery: 'ps=true',
+  };
+  const brandRaw = p.brand_code || p.brandCode || p.brand || null;
+  if (brandRaw) {
+    body.brandCode = String(brandRaw).toLowerCase().replace(/[^a-z0-9]+/g, '');
+  }
+  const categoryCode = p.category_code || p.categoryCode || null;
+  if (categoryCode) body.categories = [String(categoryCode).toLowerCase()];
+  const primaryOffer = Array.isArray(pdp?.allOffers) ? pdp.allOffers[0] : null;
+  const price = pdp?.offers?.price;
+  if (price !== null && price !== undefined && Number.isFinite(Number(price))) body.price = Number(price);
+  const offerCode =
+    p.offer_code || p.offerCode || primaryOffer?.offer_code || pdp?.offers?.offerCode || null;
+  if (offerCode) body.offerCode = offerCode;
+  return body;
+}
+
+export async function fetchPdp(
+  session,
+  { site, skuOrUrl, mode = 'auto', withCarousels = true } = {},
+) {
+  if (!['auto', 'api', 'ssr'].includes(mode)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid PDP mode "${mode}". Use auto, api, or ssr.`,
+    );
+  }
+  const normalizedSku = normalizeSkuInput(skuOrUrl);
+  const siteKey = site || normalizedSku.inferredSite || undefined;
+  const siteConfig = resolveSite(siteKey);
+  const sku = normalizedSku.sku;
+  const pdpUrl =
+    normalizedSku.pdpUrl ||
+    `https://www.noon.com/${siteConfig.urlPrefix}/-/${encodeURIComponent(sku)}/p/`;
+
+  if (mode === 'api' || mode === 'auto') {
+    const apiUrl = `${CATALOG_BASE}/u/-/${encodeURIComponent(sku)}/p/`;
+    let apiResult = null;
+    let apiError = null;
+    let payloadData = null;
+    try {
+      const response = await session.fetchApiJson({
+        site: siteConfig.site,
+        url: apiUrl,
+        method: 'GET',
+        headers: { 'x-locale': siteConfig.locale, 'x-mp-country': siteConfig.country },
+      });
+      payloadData = response?.data ?? null;
+      apiResult = normalizePdpApiResponse(payloadData, { siteConfig, sku, pdpUrl });
+    } catch (err) {
+      if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) throw err;
+      apiError = err;
+    }
+    if (apiResult) {
+      if (withCarousels !== false) {
+        const product = isPlainObject(payloadData?.product) ? payloadData.product : {};
+        const carouselBody = buildApiCarouselBody(product, sku, apiResult);
+        const { carousels, dealExpires } = await fetchPdpCarousels(session, {
+          siteConfig,
+          carouselBody,
+        });
+        apiResult.carousels = carousels;
+        apiResult.dealExpires = dealExpires;
+      }
+      return apiResult;
+    }
+    if (mode === 'api') {
+      if (apiError) throw apiError;
+      throw new NoonToolError(
+        ERROR_CODES.UPSTREAM_HTTP_ERROR,
+        `Noon PDP API returned no product for SKU ${sku}`,
+      );
+    }
+  }
+
+  const snapshot = await session.loadPageSnapshot({
+    site: siteConfig.site,
+    url: pdpUrl,
+  });
+  const ldNodes = flattenLdJson(snapshot.ldJson);
+  const productNode =
+    ldNodes.find((node) => String(node['@type']).toLowerCase() === 'product') || null;
+  const offerNodeRaw = productNode?.offers;
+  const offerNode = Array.isArray(offerNodeRaw) ? offerNodeRaw[0] : offerNodeRaw || {};
+  const aggregateRating = productNode?.aggregateRating || {};
+  const brandName = isPlainObject(productNode?.brand)
+    ? productNode.brand.name
+    : productNode?.brand || null;
+  const manufacturer = isPlainObject(productNode?.manufacturer)
+    ? productNode.manufacturer.name
+    : productNode?.manufacturer || null;
+  const specifications = {};
+  if (Array.isArray(productNode?.additionalProperty)) {
+    for (const prop of productNode.additionalProperty) {
+      if (prop && prop.name !== undefined) {
+        specifications[prop.name] = prop.value ?? null;
+      }
+    }
+  }
+  const earliestReviewDate = extractEarliestReviewDate(ldNodes);
+
+  let carousels = emptyCarousels();
+  let dealExpires = [];
+  if (withCarousels !== false) {
+    const categoryPaths = extractCategoryPaths(ldNodes, siteConfig);
+    const carouselBody = {
+      event: 'page-detail',
+      sku,
+      skuConfig: productNode?.skuConfig || sku,
+      pageSize: 50,
+      rawQuery: 'ps=true',
+    };
+    if (brandName) {
+      carouselBody.brandCode = String(brandName).toLowerCase().replace(/[^a-z0-9]+/g, '');
+    }
+    if (categoryPaths.length) {
+      carouselBody.categories = [categoryPaths[0]];
+    }
+    if (toNumberOrNull(offerNode?.price) !== null) {
+      carouselBody.price = toNumberOrNull(offerNode.price);
+    }
+    if (isPlainObject(productNode?.offers) && productNode.offers.url) {
+      try {
+        const offerCode = new URL(productNode.offers.url).searchParams.get('o');
+        if (offerCode) carouselBody.offerCode = offerCode;
+      } catch {
+        // ignore malformed offer URL
+      }
+    }
+    const carouselResult = await fetchPdpCarousels(session, { siteConfig, carouselBody });
+    carousels = carouselResult.carousels;
+    dealExpires = carouselResult.dealExpires;
   }
 
   return {
+    dataSource: 'pdp_ssr_ldjson',
     site: siteConfig.site,
     currency: siteConfig.currency,
     sku,
@@ -1038,7 +1609,11 @@ export async function fetchPdp(session, { site, skuOrUrl } = {}) {
     title: snapshot.title || productNode?.name || null,
     name: productNode?.name || snapshot.title || null,
     description: productNode?.description || null,
+    featureBullets: [],
     brand: brandName,
+    brandCode: null,
+    categoryCode: null,
+    breadcrumbs: [],
     manufacturer,
     model: productNode?.model || null,
     color: productNode?.color || null,
@@ -1050,6 +1625,10 @@ export async function fetchPdp(session, { site, skuOrUrl } = {}) {
     specifications,
     offers: {
       price: toNumberOrNull(offerNode?.price),
+      salePrice: toNumberOrNull(
+        offerNode?.priceSpecification?.price ?? offerNode?.priceSpecification?.[0]?.price,
+      ),
+      effectivePrice: toNumberOrNull(offerNode?.price),
       currency: offerNode?.priceCurrency || siteConfig.currency,
       listPrice: toNumberOrNull(
         offerNode?.priceSpecification?.price ?? offerNode?.priceSpecification?.[0]?.price,
@@ -1059,19 +1638,453 @@ export async function fetchPdp(session, { site, skuOrUrl } = {}) {
       availability: offerNode?.availability || null,
       seller: isPlainObject(offerNode?.seller) ? offerNode.seller.name : offerNode?.seller || null,
     },
+    allOffers: [],
+    totalOffersCount: null,
+    otherOffersCount: snapshot.otherOffersCount ?? null,
+    otherOffersText: snapshot.otherOffersText || null,
     rating: {
       value: toNumberOrNull(aggregateRating.ratingValue),
       count: toNumberOrNull(aggregateRating.reviewCount),
       best: toNumberOrNull(aggregateRating.bestRating),
     },
+    groups: [],
+    fbtOffers: [],
+    bestSeller: null,
+    aiOverview: null,
     earliestReviewDate,
-    otherOffersCount: snapshot.otherOffersCount ?? null,
-    otherOffersText: snapshot.otherOffersText || null,
     carousels,
     dealExpires,
     capturedNetworkCount: Array.isArray(snapshot.capturedNetworkJson)
       ? snapshot.capturedNetworkJson.length
       : 0,
+  };
+}
+
+function parseCsvRows(text) {
+  const source = String(text || '').replace(/^\uFEFF/, '');
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  for (let i = 0; i < source.length; i += 1) {
+    const ch = source[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (source[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      field = '';
+      rows.push(row);
+      row = [];
+    } else if (ch === '\r') {
+      // ignore CR; LF handles row termination
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.map((cells) => cells.map((cell) => cell.trim())).filter((cells) => cells.some((cell) => cell !== ''));
+}
+
+export function parseBatchSkuInputs(input, { fsModule } = {}) {
+  const fsMod = fsModule || fsSync;
+  const out = [];
+  const seen = new Set();
+  const addRaw = (raw) => {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    let sku;
+    try {
+      sku = normalizeSkuInput(trimmed).sku;
+    } catch {
+      return;
+    }
+    const normalized = String(sku || '').trim();
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(normalized);
+  };
+  const addEntries = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const entry of list) {
+      if (typeof entry === 'string') {
+        addRaw(entry);
+      } else if (isPlainObject(entry)) {
+        const candidate =
+          entry.sku ??
+          entry.SKU ??
+          entry.skuOrUrl ??
+          entry.product_url ??
+          entry.productUrl ??
+          entry.pdp_url ??
+          entry.url ??
+          null;
+        if (typeof candidate === 'string') addRaw(candidate);
+      }
+    }
+  };
+  const addText = (text, ext) => {
+    const normalizedExt = String(ext || 'txt').toLowerCase();
+    if (normalizedExt === 'json') {
+      let root;
+      try {
+        root = JSON.parse(String(text || ''));
+      } catch (err) {
+        throw new NoonToolError(
+          ERROR_CODES.INVALID_ARGS,
+          `Invalid batch JSON: ${err.message}`,
+        );
+      }
+      if (Array.isArray(root)) {
+        addEntries(root);
+      } else if (isPlainObject(root)) {
+        for (const key of ['items', 'winners', 'rows', 'skus', 'data']) {
+          if (Array.isArray(root[key])) {
+            addEntries(root[key]);
+            break;
+          }
+        }
+        if (out.length === 0) addEntries([root]);
+      }
+      return;
+    }
+    if (normalizedExt === 'csv') {
+      const rows = parseCsvRows(text);
+      if (!rows.length) return;
+      const header = rows[0].map((cell) => cell.toLowerCase());
+      const skuIndex = header.indexOf('sku');
+      const urlIndex = header.findIndex((cell) =>
+        ['product_url', 'producturl', 'pdp_url', 'url'].includes(cell),
+      );
+      const hasHeader = skuIndex !== -1 || urlIndex !== -1;
+      const dataRows = hasHeader ? rows.slice(1) : rows;
+      for (const cells of dataRows) {
+        if (!cells.length) continue;
+        if (String(cells[0] || '').trim().startsWith('#')) continue;
+        let candidate = null;
+        if (hasHeader) {
+          const skuCell = skuIndex !== -1 ? String(cells[skuIndex] || '').trim() : '';
+          const urlCell = urlIndex !== -1 ? String(cells[urlIndex] || '').trim() : '';
+          candidate = skuCell || urlCell || null;
+        } else {
+          candidate = String(cells[0] || '').trim() || null;
+        }
+        if (candidate) addRaw(candidate);
+      }
+      return;
+    }
+    for (const line of String(text || '').split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      addRaw(trimmed);
+    }
+  };
+
+  if (Array.isArray(input)) {
+    addEntries(input);
+  } else if (isPlainObject(input)) {
+    addEntries([input]);
+  } else if (typeof input === 'string') {
+    const raw = input.trim();
+    if (!raw) return out;
+    const extMatch = raw.toLowerCase().match(/\.([a-z0-9]+)$/);
+    const ext = extMatch ? extMatch[1] : null;
+    if (ext === 'txt' || ext === 'csv' || ext === 'json') {
+      let text;
+      try {
+        text = fsMod.readFileSync(raw, 'utf8');
+      } catch (err) {
+        throw new NoonToolError(
+          ERROR_CODES.INVALID_ARGS,
+          `Unable to read batch SKU file "${raw}": ${err.message}`,
+        );
+      }
+      addText(text, ext);
+    } else {
+      for (const part of raw.split(',')) addRaw(part);
+    }
+  }
+  return out;
+}
+
+function flattenPdpForBatch(pdp, siteConfig) {
+  const offers = isPlainObject(pdp.offers) ? pdp.offers : {};
+  const allOffers = Array.isArray(pdp.allOffers) ? pdp.allOffers : [];
+  const specifications = isPlainObject(pdp.specifications) ? pdp.specifications : {};
+  const sku = pdp.sku || null;
+  const name = pdp.name || pdp.title || null;
+  const sellerNames = [];
+  for (const offer of allOffers) {
+    if (offer && offer.store_name && !sellerNames.includes(offer.store_name)) {
+      sellerNames.push(offer.store_name);
+    }
+  }
+  if (!sellerNames.length && offers.seller) sellerNames.push(offers.seller);
+  const row = {
+    sku,
+    site: pdp.site || siteConfig?.site || null,
+    currency: pdp.currency || offers.currency || siteConfig?.currency || null,
+    data_source: pdp.dataSource || null,
+    brand: pdp.brand ?? null,
+    brand_code: pdp.brandCode ?? null,
+    name,
+    model: pdp.model ?? null,
+    color: pdp.color ?? null,
+    category_code: pdp.categoryCode ?? null,
+    price: offers.price ?? null,
+    sale_price: offers.salePrice ?? null,
+    effective_price: offers.effectivePrice ?? offers.salePrice ?? offers.price ?? null,
+    stock: offers.stock ?? null,
+    seller_name: offers.seller ?? null,
+    total_offers_count: pdp.totalOffersCount ?? offers.offerCount ?? allOffers.length,
+    other_offers_count: pdp.otherOffersCount ?? null,
+    min_offer_price: offers.minOfferPrice ?? null,
+    max_offer_price: offers.maxOfferPrice ?? null,
+    all_sellers: sellerNames.join('; '),
+    rating_value: pdp.rating?.value ?? null,
+    rating_count: pdp.rating?.count ?? null,
+    earliest_review_date: pdp.earliestReviewDate ?? null,
+    spec_count: Object.keys(specifications).length,
+    specifications_json: JSON.stringify(specifications),
+    pdp_url: pdp.pdpUrl || pdp.url || null,
+  };
+  const specRows = Object.entries(specifications).map(([specName, specValue]) => ({
+    sku,
+    name,
+    spec_name: specName,
+    spec_value: specValue,
+  }));
+  const offerRows = allOffers.map((offer) => ({
+    sku,
+    name,
+    offer_code: offer.offer_code ?? null,
+    store_name: offer.store_name ?? null,
+    partner_code: offer.partner_code ?? null,
+    price: offer.price ?? null,
+    sale_price: offer.sale_price ?? null,
+    effective_price: offer.effective_price ?? offer.sale_price ?? offer.price ?? null,
+    stock: offer.stock ?? null,
+    is_express: Boolean(offer.is_express),
+    fulfillment_type: offer.fulfillment_type ?? null,
+    delivery_eta: offer.delivery_eta ?? null,
+    seller_rating: offer.seller_rating ?? null,
+    seller_rating_count: offer.seller_rating_count ?? null,
+  }));
+  return { row, specRows, offerRows };
+}
+
+export async function fetchPdpBatch(
+  session,
+  {
+    site,
+    skus,
+    inputPath,
+    mode = 'api',
+    withCarousels = false,
+    checkpointPath,
+    resume = true,
+  } = {},
+) {
+  if (!['auto', 'api', 'ssr'].includes(mode)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid PDP mode "${mode}". Use auto, api, or ssr.`,
+    );
+  }
+  const siteConfig = resolveSite(site);
+  const requested = [];
+  const seenRequested = new Set();
+  const addRequested = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      const key = String(raw || '').trim();
+      if (!key || seenRequested.has(key)) continue;
+      seenRequested.add(key);
+      requested.push(key);
+    }
+  };
+  if (inputPath !== undefined && inputPath !== null && inputPath !== '') {
+    addRequested(parseBatchSkuInputs(inputPath));
+  }
+  if (skus !== undefined && skus !== null && skus !== '') {
+    addRequested(parseBatchSkuInputs(skus));
+  }
+  if (!requested.length) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      'No SKUs provided for batch PDP fetch. Pass skus or inputPath.',
+    );
+  }
+
+  const completedBySku = new Map();
+  if (checkpointPath && resume !== false) {
+    try {
+      if (fsSync.existsSync(checkpointPath)) {
+        const text = await fsPromises.readFile(checkpointPath, 'utf8');
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const entry = JSON.parse(trimmed);
+            if (entry && entry.ok === true && entry.row) {
+              if (entry.sku) completedBySku.set(String(entry.sku), entry);
+              if (entry.row.sku) completedBySku.set(String(entry.row.sku), entry);
+            }
+          } catch {
+            // ignore malformed checkpoint line
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable checkpoint; start fresh
+    }
+  }
+
+  const rows = [];
+  const specRows = [];
+  const offerRows = [];
+  const errors = [];
+  let resumedCount = 0;
+  let fetchedCount = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+  let checkpointReady = false;
+  const appendCheckpoint = async (entry) => {
+    if (!checkpointPath) return;
+    if (!checkpointReady) {
+      await fsPromises.mkdir(path.dirname(path.resolve(checkpointPath)), { recursive: true });
+      checkpointReady = true;
+    }
+    await fsPromises.appendFile(checkpointPath, `${JSON.stringify(entry)}\n`, 'utf8');
+  };
+
+  for (let index = 0; index < requested.length; index += 1) {
+    const sku = requested[index];
+    const previous = completedBySku.get(sku);
+    if (previous) {
+      resumedCount += 1;
+      if (previous.row) rows.push(previous.row);
+      if (Array.isArray(previous.specRows)) {
+        specRows.push(...previous.specRows);
+      } else if (previous.row && typeof previous.row.specifications_json === 'string') {
+        try {
+          const parsedSpecs = JSON.parse(previous.row.specifications_json);
+          if (isPlainObject(parsedSpecs)) {
+            for (const [specName, specValue] of Object.entries(parsedSpecs)) {
+              specRows.push({
+                sku: previous.row.sku,
+                name: previous.row.name ?? null,
+                spec_name: specName,
+                spec_value: specValue,
+              });
+            }
+          }
+        } catch {
+          // ignore malformed specifications_json in checkpoint
+        }
+      }
+      if (Array.isArray(previous.offerRows)) offerRows.push(...previous.offerRows);
+      continue;
+    }
+    fetchedCount += 1;
+    try {
+      const pdp = await fetchPdp(session, {
+        site: siteConfig.site,
+        skuOrUrl: sku,
+        mode,
+        withCarousels,
+      });
+      const flattened = flattenPdpForBatch(pdp, siteConfig);
+      rows.push(flattened.row);
+      specRows.push(...flattened.specRows);
+      offerRows.push(...flattened.offerRows);
+      succeededCount += 1;
+      await appendCheckpoint({
+        sku,
+        ok: true,
+        row: flattened.row,
+        error: null,
+        specRows: flattened.specRows,
+        offerRows: flattened.offerRows,
+      });
+    } catch (err) {
+      if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
+        const remainingSkus = requested.slice(index);
+        const partialResult = {
+          stoppedByWaf: true,
+          completedCount: succeededCount,
+          resumedCount,
+          remainingSkus,
+          rows,
+          specRows,
+          offerRows,
+          errors,
+          checkpointPath: checkpointPath || null,
+          totalRequested: requested.length,
+          fetchedCount,
+          succeededCount,
+          failedCount,
+          site: siteConfig.site,
+          currency: siteConfig.currency,
+          mode,
+        };
+        const details = {
+          ...(err.details && typeof err.details === 'object' ? err.details : {}),
+          stoppedByWaf: true,
+          completedCount: succeededCount,
+          resumedCount,
+          remainingSkus,
+          rows,
+          specRows,
+          offerRows,
+          errors,
+          checkpointPath: checkpointPath || null,
+          partialResult,
+        };
+        throw new NoonToolError(err.code, err.message, err.remediation, details);
+      }
+      failedCount += 1;
+      const errorMessage = err?.message || String(err);
+      errors.push({ sku, ok: false, error: errorMessage });
+      try {
+        await appendCheckpoint({ sku, ok: false, row: null, error: errorMessage });
+      } catch {
+        // best-effort checkpointing of failures
+      }
+    }
+  }
+
+  return {
+    site: siteConfig.site,
+    currency: siteConfig.currency,
+    mode,
+    totalRequested: requested.length,
+    resumedCount,
+    fetchedCount,
+    succeededCount,
+    failedCount,
+    checkpointPath: checkpointPath || null,
+    rows,
+    specRows,
+    offerRows,
+    errors,
   };
 }
 

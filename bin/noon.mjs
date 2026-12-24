@@ -27,6 +27,7 @@ import {
   fetchSearch,
   fetchSuggestions,
   fetchPdp,
+  fetchPdpBatch,
   fetchReviews,
 } from '../src/core/noon-api.mjs';
 import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs';
@@ -34,7 +35,7 @@ import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.1.0';
+let packageVersion = '1.2.0';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -51,10 +52,14 @@ Usage:
        [--sort popularity|price_asc|price_desc] [--new-arrivals 7_days|30_days|60_days]
        [--price-drop 7_days|30_days|365_days] [--brand <b>] [--partner <p>]
        [--title-include <regex>] [--title-exclude <regex>]
+       [--sweep-sorts] [--sorts popularity,price_asc,price_desc,new_arrivals]
        [--exclude-ads] [--dedupe] [--format json|csv|xlsx] [--out <file>]
   noon search <query-or-search-url> [same filters/export flags as category]
   noon suggest <query> [--site uae-en] [--no-fallback]
-  noon pdp <sku-or-url> [--site uae-en] [--format json|csv|xlsx] [--out <file>]
+  noon pdp <sku> [--site uae-en] [--fast|--ssr|--no-carousels] [--mode auto|api|ssr]
+       [--with-carousels] [--format json|csv|xlsx] [--out <file>]
+  noon pdp --batch <file> [--skus s1,s2] [--checkpoint <jsonl>] [--no-resume] [--out <file>]
+       [--site uae-en] [--mode api|ssr|auto] [--format json|csv|xlsx]
   noon reviews <sku> [--site uae-en] [--ratings 1,2,3] [--verified] [--sort time|high|low|helpful]
        [--grouped] [--with-ai-summary] [--format json|csv|xlsx] [--out <file>]
   noon market-summary [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
@@ -118,6 +123,17 @@ const PARSE_OPTIONS = {
   'no-fallback': { type: 'boolean' },
   'json-array': { type: 'boolean' },
   'source-type': { type: 'string' },
+  'sweep-sorts': { type: 'boolean' },
+  sorts: { type: 'string' },
+  batch: { type: 'string' },
+  skus: { type: 'string' },
+  checkpoint: { type: 'string' },
+  'no-resume': { type: 'boolean' },
+  mode: { type: 'string' },
+  fast: { type: 'boolean' },
+  ssr: { type: 'boolean' },
+  'with-carousels': { type: 'boolean' },
+  'no-carousels': { type: 'boolean' },
 };
 
 function writeJson(value) {
@@ -175,6 +191,10 @@ function makeMeta(command, result, opts, extra = {}) {
     : Array.isArray(result?.reviews)
       ? result.reviews
       : null;
+  const rowCount =
+    result?.rawRowCount ??
+    result?.totalRows ??
+    (items ? items.length : Array.isArray(result?.rows) ? result.rows.length : null);
   return {
     command,
     site: siteKey,
@@ -183,7 +203,7 @@ function makeMeta(command, result, opts, extra = {}) {
     pagesFetched: result?.pagesFetched ?? null,
     nbHits: result?.nbHits ?? null,
     nbPages: result?.nbPages ?? null,
-    rawRowCount: result?.rawRowCount ?? (items ? items.length : null),
+    rawRowCount: rowCount,
     uniqueSkuCount: result?.uniqueSkuCount ?? result?.organicUniqueSkuCount ?? null,
     adCount: result?.adCount ?? null,
     organicRawCount: result?.organicRawCount ?? null,
@@ -194,6 +214,12 @@ function makeMeta(command, result, opts, extra = {}) {
     fulfillment: result?.fulfillment ?? null,
     filters: result?.filters ?? null,
     pagesCapped: result?.pagesCapped ?? null,
+    coveragePct: result?.coveragePct ?? null,
+    coverageNote: result?.coverageNote ?? null,
+    sweepSorts: result?.sweepSorts ?? false,
+    sortsFetched: result?.sortsFetched ?? null,
+    sharedReviewPoolGroupCount: result?.sharedReviewPoolGroupCount ?? null,
+    sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     savedTo: extra.savedTo ?? null,
@@ -252,7 +278,67 @@ function getCatalogOptions(opts, positionalSlug, siteKey) {
     dedupe: Boolean(opts.dedupe),
     titleInclude: opts['title-include'],
     titleExclude: opts['title-exclude'],
+    sweepSorts: Boolean(opts['sweep-sorts']),
+    sorts: opts.sorts,
   };
+}
+
+async function exportPdpBatchResult(opts, result, command = 'pdp batch') {
+  const outPath = opts.out;
+  const format = resolveFormat(opts, outPath);
+  if (format !== 'json' && !outPath) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `--format ${format} requires --out <file path>.`,
+    );
+  }
+  if (!outPath) return { savedTo: null };
+  const savedTarget = path.resolve(String(outPath));
+  const meta = makeMeta(command, result, opts, { savedTo: savedTarget });
+  if (format === 'json') {
+    await fs.promises.mkdir(path.dirname(savedTarget), { recursive: true });
+    if (opts['json-array']) {
+      await fs.promises.writeFile(
+        savedTarget,
+        JSON.stringify(result.rows ?? [], null, 2),
+        'utf8',
+      );
+    } else {
+      await fs.promises.writeFile(
+        savedTarget,
+        JSON.stringify(
+          {
+            meta,
+            rows: result.rows ?? [],
+            specRowCount: (result.specRows ?? []).length,
+            offerRowCount: (result.offerRows ?? []).length,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    }
+    return { savedTo: savedTarget };
+  }
+  if (format === 'csv') {
+    const exported = await exportDataToFile(outPath, result.rows ?? [], {
+      format,
+      sheetName: 'Products',
+      meta,
+    });
+    return { savedTo: exported.savedTo };
+  }
+  const exported = await exportDataToFile(outPath, result.rows ?? [], {
+    format,
+    sheetName: 'Products',
+    extraSheets: [
+      { name: 'Specifications', rows: result.specRows ?? [] },
+      { name: 'Offers', rows: result.offerRows ?? [] },
+    ],
+    meta,
+  });
+  return { savedTo: exported.savedTo };
 }
 
 function resolveSnapshotTargetFilter(opts) {
@@ -424,6 +510,12 @@ async function runCommand(opts, positionals) {
             organicRawCount: catalog.organicRawCount,
             adSharePct: catalog.adSharePct,
             pagesCapped: catalog.pagesCapped,
+            coveragePct: catalog.coveragePct,
+            coverageNote: catalog.coverageNote,
+            sweepSorts: catalog.sweepSorts,
+            sortsFetched: catalog.sortsFetched,
+            sharedReviewPoolGroupCount: catalog.sharedReviewPoolGroupCount,
+            sharedReviewPoolSkuCount: catalog.sharedReviewPoolSkuCount,
             filteredOutCount: catalog.filteredOutCount,
             filters: catalog.filters,
             dbPath: store.dbPath,
@@ -531,12 +623,65 @@ async function runCommand(opts, positionals) {
   }
 
   if (command === 'pdp') {
+    if (opts.batch || opts.skus) {
+      const checkpointPath =
+        opts.checkpoint || (opts.out ? `${path.resolve(String(opts.out))}.checkpoint.jsonl` : null);
+      const batchMode = opts.ssr ? 'ssr' : opts.fast ? 'api' : opts.mode || 'api';
+      const withCarousels = Boolean(opts['with-carousels']) && !opts['no-carousels'];
+      let batchResult;
+      try {
+        batchResult = await withSession(opts, (session) =>
+          fetchPdpBatch(session, {
+            site: opts.site,
+            skus: opts.skus,
+            inputPath: opts.batch,
+            mode: batchMode,
+            withCarousels,
+            checkpointPath,
+            resume: !opts['no-resume'],
+          }),
+        );
+      } catch (err) {
+        const partial = err?.details?.partialResult;
+        if (
+          err instanceof NoonToolError &&
+          err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED &&
+          partial
+        ) {
+          let savedTo = null;
+          if (opts.out && Array.isArray(partial.rows) && partial.rows.length > 0) {
+            const exported = await exportPdpBatchResult(opts, partial, 'pdp batch');
+            savedTo = exported.savedTo;
+          }
+          throw new NoonToolError(err.code, err.message, err.remediation, {
+            ...(err.details && typeof err.details === 'object' ? err.details : {}),
+            savedTo,
+            checkpointPath: partial.checkpointPath ?? checkpointPath,
+          });
+        }
+        throw err;
+      }
+      const exported = await exportPdpBatchResult(opts, batchResult, 'pdp batch');
+      const meta = makeMeta('pdp batch', batchResult, opts, exported);
+      return {
+        envelope: makeOkEnvelope(
+          meta,
+          exported.savedTo ? { ...batchResult, savedTo: exported.savedTo } : batchResult,
+        ),
+        exitCode: 0,
+      };
+    }
     const skuOrUrl = positionals[1];
     if (!skuOrUrl) {
-      throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon pdp <sku-or-url> [--site <site>]');
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'Usage: noon pdp <sku-or-url> [--site <site>] [--fast|--ssr] or noon pdp --batch <file>',
+      );
     }
+    const mode = opts.ssr ? 'ssr' : opts.fast ? 'api' : opts.mode || 'auto';
+    const withCarousels = opts['no-carousels'] ? false : true;
     const result = await withSession(opts, (session) =>
-      fetchPdp(session, { site: opts.site, skuOrUrl }),
+      fetchPdp(session, { site: opts.site, skuOrUrl, mode, withCarousels }),
     );
     const exported = await maybeExport(opts, result, [result], 'PDP', {
       command: 'pdp',

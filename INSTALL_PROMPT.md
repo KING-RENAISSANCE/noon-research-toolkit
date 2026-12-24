@@ -2,6 +2,13 @@
 
 将下方代码块完整复制发给任意支持终端或 MCP 的 AI Agent（如 WorkBuddy、Antigravity、Claude Code、Codex、Cursor、OpenClaw 等），即可自动完成克隆、依赖安装、单元测试、客户端精准接入与隔离 Chrome 活体自检。
 
+> **v1.2.0 新增能力（安装后即可使用）**
+> - 官方品牌字典：`facets[code="brand"]` + `brand_code` -> `brand_canonical` / `brand_source`（`brand|brand_facet|brand_code|generic|unknown`），汇总输出 `genericBrandCount` / `brandSourceBreakdown`；商品行自带 `plp_specifications` 与 `is_selling_fast`（汇总 `sellingFast`）。
+> - 共享评论池检测：`suspected_shared_review_pool` / `review_pool_key` / `review_pool_sku_count`，汇总使用 `dedupedSeriesRatingCount` 与 `sharedReviewPoolWarning`（不要直接把变体 SKU 的 `rating_count` 相加）。
+> - 覆盖率与多排序：`coveragePct` / `coverageNote` 与 `--sweep-sorts`（默认 `popularity,price_asc,price_desc,new_arrivals`，可用 `--sorts` 自定义）。
+> - 快速 v3 PDP JSON API：`noon pdp <sku>`（约 0.5 秒，完整 `specifications` + `allOffers` + `groups`；`--ssr` 需要 `earliestReviewDate` 时使用）与可断点续跑 `noon pdp --batch <file> --out <xlsx|json>`（自动 checkpoint，4 表 XLSX：`Products` / `Specifications` / `Offers` / `Meta`）。
+> - MCP 工具共 16 个，新增 `noon_pdp_batch`；`noon_search` / `noon_category` 等支持 `sweepSorts` / `sorts`。
+
 ````markdown
 请帮我在这台电脑上安装并配置 `noon-research-toolkit`（Noon 阿联酋/沙特/埃及多站电商调研 CLI + MCP + Skill 工具包），Git 仓库地址：https://github.com/KING-RENAISSANCE/noon-research-toolkit.git
 

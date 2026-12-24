@@ -29,6 +29,7 @@ import {
   fetchSearch,
   fetchSuggestions,
   fetchPdp,
+  fetchPdpBatch,
   fetchReviews,
 } from '../src/core/noon-api.mjs';
 import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs';
@@ -36,7 +37,7 @@ import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.1.0';
+let VERSION = '1.2.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -97,6 +98,10 @@ function metaFor(command, result, args = {}, extra = {}) {
     : Array.isArray(result?.reviews)
       ? result.reviews
       : null;
+  const rowCount =
+    result?.rawRowCount ??
+    result?.totalRows ??
+    (items ? items.length : Array.isArray(result?.rows) ? result.rows.length : null);
   return {
     command,
     site: siteKey,
@@ -105,7 +110,7 @@ function metaFor(command, result, args = {}, extra = {}) {
     pagesFetched: result?.pagesFetched ?? null,
     nbHits: result?.nbHits ?? null,
     nbPages: result?.nbPages ?? null,
-    rawRowCount: result?.rawRowCount ?? (items ? items.length : null),
+    rawRowCount: rowCount,
     uniqueSkuCount: result?.uniqueSkuCount ?? result?.organicUniqueSkuCount ?? null,
     adCount: result?.adCount ?? null,
     organicRawCount: result?.organicRawCount ?? null,
@@ -116,6 +121,12 @@ function metaFor(command, result, args = {}, extra = {}) {
     fulfillment: result?.fulfillment ?? null,
     filters: result?.filters ?? null,
     pagesCapped: result?.pagesCapped ?? null,
+    coveragePct: result?.coveragePct ?? null,
+    coverageNote: result?.coverageNote ?? null,
+    sweepSorts: result?.sweepSorts ?? false,
+    sortsFetched: result?.sortsFetched ?? null,
+    sharedReviewPoolGroupCount: result?.sharedReviewPoolGroupCount ?? null,
+    sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     savedTo: extra.savedTo ?? null,
@@ -133,6 +144,12 @@ function buildExportMeta(command, result, args) {
     organicRawCount: result?.organicRawCount ?? null,
     adSharePct: result?.adSharePct ?? null,
     pagesCapped: result?.pagesCapped ?? null,
+    coveragePct: result?.coveragePct ?? null,
+    coverageNote: result?.coverageNote ?? null,
+    sweepSorts: result?.sweepSorts ?? false,
+    sortsFetched: result?.sortsFetched ?? null,
+    sharedReviewPoolGroupCount: result?.sharedReviewPoolGroupCount ?? null,
+    sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     filteredOutCount: result?.filteredOutCount ?? null,
   };
 }
@@ -243,6 +260,8 @@ const catalogShape = {
   pages: z.coerce.number().int().min(1).max(10).optional().describe('Pages to fetch (1..10, default 1)'),
   fulfillment: z.enum(['all', 'rocket', 'express', 'global']).optional().describe('Fulfillment filter (default all)'),
   sort: z.string().optional().describe('Sort: popularity, price_asc, price_desc'),
+  sweepSorts: z.boolean().optional().describe('Merge multiple sort slices (default popularity, price_asc, price_desc, new_arrivals) for broader coverage'),
+  sorts: z.string().optional().describe('Comma-separated sort keys for multi-sort sweep, e.g. "popularity,price_asc,new_arrivals"'),
   newArrivals: z.string().optional().describe('New arrivals window: 7_days, 30_days, 60_days'),
   priceDrop: z.string().optional().describe('Price drop window: 7_days, 30_days, 365_days'),
   brand: z.string().optional(),
@@ -262,6 +281,8 @@ function catalogOptions(args, extra = {}) {
     pages: args.pages ?? 1,
     fulfillment: args.fulfillment ?? 'all',
     sort: args.sort,
+    sweepSorts: Boolean(args.sweepSorts),
+    sorts: args.sorts,
     newArrivals: args.newArrivals,
     priceDrop: args.priceDrop,
     brand: args.brand,
@@ -413,17 +434,137 @@ server.registerTool(
 server.registerTool(
   'noon_pdp',
   {
-    description: 'Load a product detail page and extract JSON-LD specs, offer validity, earliest review date, other offers count and related carousels.',
+    description: 'Load a product detail page via the fast v3 PDP JSON API (auto/api) or SSR JSON-LD (ssr), extracting full specifications, all offers, groups, offer validity, earliest review date and related carousels.',
     inputSchema: {
       skuOrUrl: z.string().describe('Noon SKU or product URL'),
       site: z.string().optional(),
+      mode: z.enum(['auto', 'api', 'ssr']).optional().describe('PDP data source: auto (v3 API with SSR fallback), api, or ssr'),
+      withCarousels: z.boolean().optional().describe('Fetch /pdp/carousels related product streams (default true)'),
     },
   },
   async (args) =>
     toolHandler('pdp', args, async () => {
       const session = await getSession();
-      const data = await fetchPdp(session, { site: args.site, skuOrUrl: args.skuOrUrl });
+      const data = await fetchPdp(session, {
+        site: args.site,
+        skuOrUrl: args.skuOrUrl,
+        mode: args.mode,
+        withCarousels: args.withCarousels,
+      });
       return { data };
+    }),
+);
+
+server.registerTool(
+  'noon_pdp_batch',
+  {
+    description: 'Fetch many PDPs sequentially via the fast v3 PDP JSON API (or SSR) with resumable NDJSON checkpointing; exports Products/Specifications/Offers/Meta XLSX sheets or a { meta, rows } JSON envelope.',
+    inputSchema: {
+      skus: z.array(z.string()).optional().describe('Array of SKUs or Noon product URLs'),
+      inputPath: z.string().optional().describe('Path to a .txt/.csv/.json batch SKU file'),
+      site: z.string().optional(),
+      mode: z.enum(['api', 'ssr', 'auto']).optional().describe('PDP data source (default api)'),
+      withCarousels: z.boolean().optional().describe('Fetch /pdp/carousels for each PDP (default false)'),
+      checkpointPath: z.string().optional().describe('NDJSON checkpoint path for resume'),
+      resume: z.boolean().optional().describe('Resume from checkpointPath when present (default true)'),
+      inlineLimit: catalogShape.inlineLimit,
+      outPath: catalogShape.outPath,
+      format: catalogShape.format,
+    },
+  },
+  async (args) =>
+    toolHandler('pdp batch', args, async () => {
+      const session = await getSession();
+      const inlineLimit = clampInlineLimit(args.inlineLimit);
+      const doExport = async (batchResult) => {
+        const resolved = path.resolve(String(args.outPath));
+        const format = guessFormat(args.format, args.outPath);
+        const meta = {
+          ...buildExportMeta('pdp batch', batchResult, args),
+          savedTo: resolved,
+          specRowCount: (batchResult.specRows || []).length,
+          offerRowCount: (batchResult.offerRows || []).length,
+        };
+        if (format === 'json') {
+          await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
+          await fs.promises.writeFile(
+            resolved,
+            JSON.stringify(
+              {
+                meta,
+                rows: batchResult.rows || [],
+                specRowCount: (batchResult.specRows || []).length,
+                offerRowCount: (batchResult.offerRows || []).length,
+              },
+              null,
+              2,
+            ),
+            'utf8',
+          );
+          return resolved;
+        }
+        const exported = await exportDataToFile(args.outPath, batchResult.rows || [], {
+          format,
+          sheetName: 'Products',
+          extraSheets:
+            format === 'xlsx'
+              ? [
+                  { name: 'Specifications', rows: batchResult.specRows || [] },
+                  { name: 'Offers', rows: batchResult.offerRows || [] },
+                ]
+              : [],
+          meta,
+          listKey: 'rows',
+          jsonEnvelope: true,
+        });
+        return exported.savedTo;
+      };
+      let result;
+      try {
+        result = await fetchPdpBatch(session, {
+          site: args.site,
+          skus: args.skus,
+          inputPath: args.inputPath,
+          mode: args.mode ?? 'api',
+          withCarousels: args.withCarousels ?? false,
+          checkpointPath: args.checkpointPath,
+          resume: args.resume,
+        });
+      } catch (err) {
+        const partial = err?.details?.partialResult;
+        if (
+          err instanceof NoonToolError &&
+          err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED &&
+          partial
+        ) {
+          let savedTo = null;
+          if (args.outPath && Array.isArray(partial.rows) && partial.rows.length > 0) {
+            savedTo = await doExport(partial);
+          }
+          throw new NoonToolError(err.code, err.message, err.remediation, {
+            ...(err.details && typeof err.details === 'object' ? err.details : {}),
+            savedTo,
+            checkpointPath: partial.checkpointPath ?? args.checkpointPath ?? null,
+          });
+        }
+        throw err;
+      }
+      let savedTo = null;
+      if (args.outPath) savedTo = await doExport(result);
+      const data = {
+        ...result,
+        totalRows: result.rows.length,
+        inlineLimit,
+        previewCount: Math.min(result.rows.length, inlineLimit),
+        truncated: result.rows.length > inlineLimit,
+        rows: result.rows.slice(0, inlineLimit),
+        specRows: result.specRows.slice(0, inlineLimit),
+        offerRows: result.offerRows.slice(0, inlineLimit),
+        specRowCount: result.specRows.length,
+        offerRowCount: result.offerRows.length,
+      };
+      if (savedTo) data.savedTo = savedTo;
+      return { data, metaExtra: { savedTo } };
     }),
 );
 
@@ -658,6 +799,12 @@ server.registerTool(
           organicRawCount: catalog.organicRawCount,
           adSharePct: catalog.adSharePct,
           pagesCapped: catalog.pagesCapped,
+          coveragePct: catalog.coveragePct,
+          coverageNote: catalog.coverageNote,
+          sweepSorts: catalog.sweepSorts,
+          sortsFetched: catalog.sortsFetched,
+          sharedReviewPoolGroupCount: catalog.sharedReviewPoolGroupCount,
+          sharedReviewPoolSkuCount: catalog.sharedReviewPoolSkuCount,
           filteredOutCount: catalog.filteredOutCount,
           filters: catalog.filters,
           dbPath: store.dbPath,

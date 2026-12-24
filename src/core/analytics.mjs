@@ -67,32 +67,238 @@ export function canonicalizeBrandLabel(variantsMap) {
   return ranked[0].label;
 }
 
-export function applyCanonicalBrands(items) {
+function facetValuesOf(brandFacetMap) {
+  const values = [];
+  if (brandFacetMap instanceof Map) {
+    for (const value of brandFacetMap.values()) values.push(value);
+  } else if (brandFacetMap && typeof brandFacetMap === 'object') {
+    for (const value of Object.values(brandFacetMap)) values.push(value);
+  }
+  return values;
+}
+
+function facetLookup(brandFacetMap, lowerKey) {
+  if (!lowerKey) return null;
+  if (brandFacetMap instanceof Map) {
+    if (brandFacetMap.has(lowerKey)) {
+      const value = brandFacetMap.get(lowerKey);
+      const text = typeof value === 'string' ? value.trim() : '';
+      return text || null;
+    }
+    for (const [key, value] of brandFacetMap.entries()) {
+      if (String(key ?? '').trim().toLowerCase() !== lowerKey) continue;
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text) return text;
+    }
+    return null;
+  }
+  if (brandFacetMap && typeof brandFacetMap === 'object') {
+    if (Object.prototype.hasOwnProperty.call(brandFacetMap, lowerKey)) {
+      const value = brandFacetMap[lowerKey];
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text) return text;
+    }
+    for (const [key, value] of Object.entries(brandFacetMap)) {
+      if (String(key ?? '').trim().toLowerCase() !== lowerKey) continue;
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (text) return text;
+    }
+  }
+  return null;
+}
+
+export function applyCanonicalBrands(items, { brandFacetMap } = {}) {
   const list = Array.isArray(items) ? items : [];
   const variantsByKey = new Map();
+  const addVariant = (key, label) => {
+    if (!key || !label) return;
+    if (!variantsByKey.has(key)) variantsByKey.set(key, new Map());
+    const variants = variantsByKey.get(key);
+    variants.set(label, (variants.get(label) || 0) + 1);
+  };
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const rawBrand = typeof item.brand === 'string' ? item.brand.trim() : '';
     if (!rawBrand) continue;
-    const key = rawBrand.toLowerCase();
-    if (!variantsByKey.has(key)) variantsByKey.set(key, new Map());
-    const variants = variantsByKey.get(key);
-    variants.set(rawBrand, (variants.get(rawBrand) || 0) + 1);
+    addVariant(rawBrand.toLowerCase(), rawBrand);
+  }
+  for (const facetValue of facetValuesOf(brandFacetMap)) {
+    const label = typeof facetValue === 'string' ? facetValue.trim() : '';
+    if (!label) continue;
+    addVariant(label.toLowerCase(), label);
   }
   const canonicalByKey = new Map();
   for (const [key, variants] of variantsByKey.entries()) {
     canonicalByKey.set(key, canonicalizeBrandLabel(variants));
   }
+  const codeToBrand = new Map();
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const rawBrand = typeof item.brand === 'string' ? item.brand.trim() : '';
-    if (!rawBrand) {
-      item.brand_canonical = null;
+    const brandCode =
+      item.brand_code === null || item.brand_code === undefined
+        ? ''
+        : String(item.brand_code).trim();
+    if (!rawBrand || !brandCode) continue;
+    const codeKey = brandCode.toLowerCase();
+    if (!codeToBrand.has(codeKey)) {
+      codeToBrand.set(
+        codeKey,
+        canonicalByKey.get(rawBrand.toLowerCase()) ?? rawBrand,
+      );
+    }
+  }
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rawBrand =
+      typeof item.brand === 'string'
+        ? item.brand.trim()
+        : item.brand === null || item.brand === undefined
+          ? ''
+          : String(item.brand).trim();
+    const brandCode =
+      item.brand_code === null || item.brand_code === undefined
+        ? ''
+        : String(item.brand_code).trim();
+    const codeKey = brandCode.toLowerCase();
+    if (rawBrand) {
+      item.brand_canonical = canonicalByKey.get(rawBrand.toLowerCase()) ?? rawBrand;
+      item.brand_source = 'brand';
       continue;
     }
-    item.brand_canonical = canonicalByKey.get(rawBrand.toLowerCase()) ?? rawBrand;
+    if (codeKey && codeKey === 'generic') {
+      item.brand_canonical = null;
+      item.brand_source = 'generic';
+      continue;
+    }
+    if (codeKey) {
+      const facetName = facetLookup(brandFacetMap, codeKey);
+      if (facetName) {
+        item.brand_canonical = canonicalByKey.get(facetName.toLowerCase()) ?? facetName;
+        item.brand_source = 'brand_facet';
+        continue;
+      }
+      const mapped = codeToBrand.get(codeKey);
+      if (mapped) {
+        item.brand_canonical = mapped;
+      } else {
+        item.brand_canonical = canonicalByKey.get(codeKey) ?? brandCode;
+      }
+      item.brand_source = 'brand_code';
+      continue;
+    }
+    item.brand_canonical = null;
+    item.brand_source = 'unknown';
   }
   return list;
+}
+
+export function annotateSharedReviewPools(items, { minRatingCount = 5 } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const distinctByKey = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const key = productKey(item);
+    if (!key) continue;
+    const existing = distinctByKey.get(key);
+    if (!existing) {
+      distinctByKey.set(key, item);
+    } else if (existing.is_sponsored && !item.is_sponsored) {
+      distinctByKey.set(key, item);
+    }
+  }
+  const threshold = Number.isFinite(Number(minRatingCount)) ? Number(minRatingCount) : 5;
+  const poolBySku = new Map();
+  const poolGroups = new Map();
+  for (const [key, item] of distinctByKey.entries()) {
+    const ratingCountValue = toFiniteNumber(item.rating_count);
+    const ratingValue = toFiniteNumber(item.rating_value);
+    if (ratingCountValue === null || ratingCountValue < threshold || ratingValue === null) {
+      poolBySku.set(key, null);
+      continue;
+    }
+    const brandRaw = item.brand_canonical || item.brand_code || item.brand || '(unknown)';
+    const brandKey = String(brandRaw).trim().toLowerCase() || '(unknown)';
+    const ratingCount = Math.trunc(ratingCountValue);
+    const poolKey = `${brandKey}|${ratingValue.toFixed(2)}|${ratingCount}`;
+    poolBySku.set(key, poolKey);
+    if (!poolGroups.has(poolKey)) {
+      poolGroups.set(poolKey, {
+        poolKey,
+        brand: brandKey,
+        brandKey,
+        ratingValue,
+        ratingCount,
+        skus: [],
+      });
+    }
+    poolGroups.get(poolKey).skus.push(String(item.sku || key));
+  }
+  const sharedPoolKeys = new Set();
+  for (const [poolKey, group] of poolGroups.entries()) {
+    if (group.skus.length >= 2) sharedPoolKeys.add(poolKey);
+  }
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const key = productKey(item);
+    const poolKey = poolBySku.get(key) ?? null;
+    const group = poolKey ? poolGroups.get(poolKey) : null;
+    if (poolKey && group && group.skus.length >= 2) {
+      item.suspected_shared_review_pool = true;
+      item.review_pool_key = poolKey;
+      item.review_pool_sku_count = group.skus.length;
+    } else {
+      item.suspected_shared_review_pool = false;
+      item.review_pool_key = null;
+      const ratingCountValue = toFiniteNumber(item.rating_count);
+      item.review_pool_sku_count = ratingCountValue !== null ? 1 : null;
+    }
+  }
+  let rawRatingCountSum = 0;
+  let dedupedSeriesRatingCount = 0;
+  const countedPools = new Set();
+  for (const [key, item] of distinctByKey.entries()) {
+    const ratingCountValue = toFiniteNumber(item.rating_count);
+    const ratingCount = ratingCountValue !== null ? ratingCountValue : 0;
+    rawRatingCountSum += ratingCount;
+    const poolKey = poolBySku.get(key);
+    if (poolKey && sharedPoolKeys.has(poolKey)) {
+      if (!countedPools.has(poolKey)) {
+        countedPools.add(poolKey);
+        dedupedSeriesRatingCount += ratingCount;
+      }
+    } else {
+      dedupedSeriesRatingCount += ratingCount;
+    }
+  }
+  let sharedReviewPoolSkuCount = 0;
+  const groups = [];
+  for (const poolKey of sharedPoolKeys) {
+    const group = poolGroups.get(poolKey);
+    if (!group) continue;
+    const skuCount = group.skus.length;
+    sharedReviewPoolSkuCount += skuCount;
+    groups.push({
+      poolKey,
+      brand: group.brand,
+      ratingValue: group.ratingValue,
+      ratingCount: group.ratingCount,
+      skuCount,
+      skus: [...group.skus],
+    });
+  }
+  groups.sort(
+    (a, b) =>
+      b.ratingCount * b.skuCount - a.ratingCount * a.skuCount ||
+      String(a.poolKey).localeCompare(String(b.poolKey)),
+  );
+  return {
+    rawRatingCountSum,
+    dedupedSeriesRatingCount,
+    sharedReviewPoolGroupCount: sharedPoolKeys.size,
+    sharedReviewPoolSkuCount,
+    groups: groups.slice(0, 20),
+  };
 }
 
 export function dedupeProducts(items, { excludeAds = false } = {}) {
@@ -195,6 +401,7 @@ export function computeMarketSummary(catalogResult) {
   const organicRawCount = fetchedRawRowCount - fetchedAdCount;
   const adSharePct =
     fetchedRawRowCount > 0 ? Math.round((fetchedAdCount / fetchedRawRowCount) * 10000) / 100 : 0;
+  const sharedPoolStats = annotateSharedReviewPools(organic);
 
   const brandCounts = new Map();
   const brandVariantsByKey = new Map();
@@ -216,11 +423,20 @@ export function computeMarketSummary(catalogResult) {
   const ratingBuckets = { '4.5-5': 0, '4.0-4.49': 0, '3.5-3.99': 0, 'below-3.5': 0, unrated: 0 };
   const prices = [];
   let unknownBrandCount = 0;
+  let genericBrandCount = 0;
+  const brandSourceBreakdown = {
+    brand: 0,
+    brand_facet: 0,
+    brand_code: 0,
+    generic: 0,
+    unknown: 0,
+  };
   let withBsr = 0;
   let withRating = 0;
   let ratingValueSum = 0;
   let ratingCountSum = 0;
   let lowStockCount = 0;
+  let sellingFastCount = 0;
   let discountedCount = 0;
   let dealTagCount = 0;
   let discountSum = 0;
@@ -231,14 +447,24 @@ export function computeMarketSummary(catalogResult) {
   for (const item of organic) {
     const rawBrand =
       item?.brand === null || item?.brand === undefined ? '' : String(item.brand).trim();
+    const canonicalBrand =
+      typeof item?.brand_canonical === 'string' ? item.brand_canonical.trim() : '';
+    const brandCodeLower = String(item?.brand_code || '').trim().toLowerCase();
     let brand;
-    if (!rawBrand) {
+    if (canonicalBrand) {
+      brand = canonicalBrand;
+    } else if (rawBrand) {
+      brand = canonicalBrandByKey.get(rawBrand.toLowerCase()) || rawBrand;
+    } else if (item?.brand_source === 'generic' || brandCodeLower === 'generic') {
+      brand = '(generic)';
+      genericBrandCount += 1;
+    } else {
       brand = '(unknown)';
       unknownBrandCount += 1;
-    } else {
-      brand = canonicalBrandByKey.get(rawBrand.toLowerCase()) || rawBrand;
     }
     brandCounts.set(brand, (brandCounts.get(brand) || 0) + 1);
+    const brandSourceKey = item?.brand_source || (rawBrand ? 'brand' : 'unknown');
+    brandSourceBreakdown[brandSourceKey] = (brandSourceBreakdown[brandSourceKey] || 0) + 1;
     const seller = item.seller_name || '(unknown)';
     sellerCounts.set(seller, (sellerCounts.get(seller) || 0) + 1);
     const fulfillment = item.fulfillment_type || (item.is_express ? 'express' : 'unknown');
@@ -277,6 +503,7 @@ export function computeMarketSummary(catalogResult) {
 
     const stock = toFiniteNumber(item.stock);
     if (stock !== null && stock <= 5) lowStockCount += 1;
+    if (item.is_selling_fast === true) sellingFastCount += 1;
 
     const discount = toFiniteNumber(item.discount_pct);
     if (discount !== null && discount > 0) {
@@ -306,6 +533,10 @@ export function computeMarketSummary(catalogResult) {
     organicRawCount,
     adSharePct,
     pagesCapped: result.pagesCapped ?? null,
+    coveragePct: result.coveragePct ?? null,
+    coverageNote: result.coverageNote ?? null,
+    sweepSorts: result.sweepSorts ?? false,
+    sortsFetched: result.sortsFetched ?? null,
     filteredOutCount: result.filteredOutCount ?? 0,
     titleMatchSharePct: result.titleMatchSharePct ?? null,
     filters: result.filters ?? null,
@@ -317,6 +548,9 @@ export function computeMarketSummary(catalogResult) {
     brandCount: brandRows.length,
     unknownBrandCount,
     unknownBrandSharePct: pct(unknownBrandCount),
+    genericBrandCount,
+    genericBrandSharePct: pct(genericBrandCount),
+    brandSourceBreakdown,
     sellerShareTop10: sellerRows.slice(0, 10),
     sellerCount: sellerRows.length,
     priceQuantiles: computeQuantiles(prices),
@@ -335,6 +569,14 @@ export function computeMarketSummary(catalogResult) {
       coveragePct: pct(withRating),
       avgRating: withRating > 0 ? Math.round((ratingValueSum / withRating) * 100) / 100 : null,
       totalRatingCount: ratingCountSum,
+      dedupedSeriesRatingCount: sharedPoolStats.dedupedSeriesRatingCount,
+      sharedReviewPoolGroupCount: sharedPoolStats.sharedReviewPoolGroupCount,
+      sharedReviewPoolSkuCount: sharedPoolStats.sharedReviewPoolSkuCount,
+      sharedReviewPoolGroups: sharedPoolStats.groups.slice(0, 10),
+      sharedReviewPoolWarning:
+        sharedPoolStats.sharedReviewPoolGroupCount > 0
+          ? `Detected ${sharedPoolStats.sharedReviewPoolGroupCount} shared review pool(s) covering ${sharedPoolStats.sharedReviewPoolSkuCount} SKUs; use dedupedSeriesRatingCount instead of summing rating_count across variant SKUs.`
+          : null,
       buckets: ratingBuckets,
     },
     lowStock: {
@@ -342,6 +584,12 @@ export function computeMarketSummary(catalogResult) {
       count: lowStockCount,
       sharePct: pct(lowStockCount),
     },
+    sellingFast: {
+      count: sellingFastCount,
+      sharePct: pct(sellingFastCount),
+    },
+    sharedReviewPoolGroupCount: sharedPoolStats.sharedReviewPoolGroupCount,
+    sharedReviewPoolSkuCount: sharedPoolStats.sharedReviewPoolSkuCount,
     discountStats: {
       discountedCount,
       discountSharePct: pct(discountedCount),
@@ -390,6 +638,12 @@ export function findNewWinners(catalogResult, { minRating = 0, limit = 25 } = {}
     nbHits: result.nbHits ?? null,
     rawRowCount: rawItems.length,
     pagesCapped: result.pagesCapped ?? null,
+    coveragePct: result.coveragePct ?? null,
+    coverageNote: result.coverageNote ?? null,
+    sweepSorts: result.sweepSorts ?? false,
+    sortsFetched: result.sortsFetched ?? null,
+    sharedReviewPoolGroupCount: result.sharedReviewPoolGroupCount ?? null,
+    sharedReviewPoolSkuCount: result.sharedReviewPoolSkuCount ?? null,
     filteredOutCount: result.filteredOutCount ?? 0,
     titleMatchSharePct: result.titleMatchSharePct ?? null,
     organicUniqueSkuCount: organic.length,

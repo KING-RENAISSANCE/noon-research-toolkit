@@ -1,6 +1,6 @@
 # Noon 多站电商调研工具包（CLI + MCP + Skill + SQLite）
 
-Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.1.0**，新增真实关键词调研能力：类目/关键词/搜索 URL 统一解析、标题正则过滤、`effective_price` 实际成交价、品牌大小写归一、广告占比与 10 页上限检测、`suggest` 长短语回退、JSON 导出信封与 XLSX `Meta` 表）。一套 `src/core/` 引擎同时驱动：
+Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.2.0**，新增官方品牌字典与 `brand_source`、原生 `plp_specifications` / `is_selling_fast`、共享评论池检测与去重评分总量、`coveragePct` / `--sweep-sorts` 多排序切片合并、快速 v3 PDP JSON API 与可断点续跑 `noon pdp --batch` 四表 XLSX 导出）。一套 `src/core/` 引擎同时驱动：
 
 - **`noon` CLI**：统一 JSON 响应信封，支持 JSON / UTF-8 BOM CSV / ExcelJS XLSX 导出与大结果落盘。
 - **`noon-mcp` 薄层 stdio MCP Server**：基于官方 `@modelcontextprotocol/sdk` + `zod`，`stdout` 100% 纯净用于 JSON-RPC 帧通信。
@@ -158,11 +158,16 @@ noon category data-storage --site egypt-en --fulfillment all --pages 1
 # 关键词搜索 / 联想词
 noon search ssd --site uae-en
 noon search "https://www.noon.com/saudi-en/search/?q=SATA%20SSD"
+noon search ssd --site uae-en --pages 3 --sweep-sorts
+noon search ssd --site uae-en --sweep-sorts --sorts popularity,price_asc,new_arrivals
 noon suggest ssd --site uae-en
 noon suggest "SATA Solid State Drive" --site uae-en --no-fallback
 
 # 商品详情与评论 VOC（含 AI 摘要）
-noon pdp N70139107V --site uae-en
+noon pdp N70139107V --site uae-en --fast
+noon pdp N70139107V --site uae-en --ssr --no-carousels
+noon pdp --batch exports/skus.txt --site uae-en --out exports/pdp-batch.xlsx
+noon pdp --batch exports/skus.csv --checkpoint exports/pdp.checkpoint.jsonl --out exports/pdp-batch.json
 noon pdp N70139107V --site uae-en --out exports/pdp.json
 noon reviews N70139107V --site uae-en --verified --ratings 1,2,3 --with-ai-summary
 
@@ -210,6 +215,41 @@ noon snapshot diff --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 - 需要兼容旧版的裸数组 JSON（`items` 直接是数组）时，CLI 加 `--json-array`。
 - XLSX 导出在 `meta` 存在时自动追加 **`Meta` 工作表**（两列 `field` / `value`，嵌套对象如 `filters` 会 JSON 序列化）；若 `extraSheets` 已显式包含名为 `Meta` 的表则不会重复追加。`pdp --out pdp.json` 现在也可直接落盘。
 
+## v1.2 新能力（品牌字典 / 共享评论池 / 覆盖率 / v3 PDP API + 批量）
+
+### 官方品牌字典与 `brand_source`
+- 采集阶段从响应 `facets` 中 `code="brand"` 的字典（`facets[].data[]`）构建 `extractBrandFacetMap(facets)`，并结合商品自带的 `brand_code` 在 `applyCanonicalBrands(items, { brandFacetMap })` 中解析规范品牌。
+- 原始 `brand` 与 `brand_code` 永远原样保留；新增 `brand_canonical` 与 `brand_source`，取值：
+  - `brand`：原始 `brand` 非空；
+  - `brand_facet`：`brand` 为空但 `brand_code` 命中官方品牌字典（如 `brand: null, brand_code: "kingspec"` -> `brand_canonical: "KingSpec"`）；
+  - `brand_code`：`brand` 为空且字典未命中，但 `brand_code` 非空（优先复用同批数据中 `brand + brand_code` 的映射）；
+  - `generic`：`brand_code` 为 `generic`（汇总归入 `(generic)`，不混入 `(unknown)`）；
+  - `unknown`：无任何品牌信息（汇总归入 `(unknown)`）。
+- `market-summary` 新增 `genericBrandCount`、`genericBrandSharePct` 与 `brandSourceBreakdown`（按 `brand_source` 计数），与既有 `unknownBrandCount`、`unknownBrandSharePct`、`brandShareTop10`、`brandCount` 并列输出。
+
+### 原生 `plp_specifications` 与 `is_selling_fast`
+- 目录命中新增 `plp_specifications`（清洗后的键值对对象；空对象/缺失为 `null`）与 `is_selling_fast`（`is_selling_fast === true`，或 nudge `code` 为 `selling_fast`，或文本匹配 `/selling\s*(?:out\s*)?fast/i`）。
+- `market-summary` 新增 `sellingFast: { count, sharePct }`，统计自然位商品中 `is_selling_fast === true` 的占比。
+
+### 共享评论池检测与去重评分总量
+- Noon 会把同一商品系列/变体 SKU 的评论合并展示（例如不同容量/型号共享同一 `brand + rating_value + rating_count`），**直接把各 SKU 的 `rating_count` 相加会严重高估系列评论总量**。
+- `annotateSharedReviewPools(items)` 按去重后的独立 SKU 聚合 `(brandKey | rating_value | rating_count)` 键；同一键覆盖 `>= 2` 个 SKU 即标记为疑似共享评论池：
+  - 商品行新增 `suspected_shared_review_pool`、`review_pool_key`、`review_pool_sku_count`；
+  - 目录结果暴露 `sharedReviewPoolGroupCount` 与 `sharedReviewPoolSkuCount`；
+  - `market-summary.ratingStats` 保留兼容字段 `totalRatingCount`（SKU 简单求和），同时新增 `dedupedSeriesRatingCount`（同一共享池只计一次）、`sharedReviewPoolGroupCount`、`sharedReviewPoolSkuCount`、`sharedReviewPoolGroups`（Top 10）与 `sharedReviewPoolWarning`。做系列评论规模判断请使用 `dedupedSeriesRatingCount`。
+
+### 覆盖率与多排序切片合并（`--sweep-sorts` / `--sorts`）
+- 目录结果新增 `coveragePct`（`organicUniqueBeforeFilter / nbHits`，封顶 100）、`coverageNote`、`organicUniqueBeforeFilter`、`sweepSorts`、`sortsFetched`、`perSliceStats`（多排序时记录每个排序切片的 `pagesFetched` / `rawRows` / `organicUniqueSkus` / `nbHits` / `nbPages`）。
+- `--sweep-sorts` 默认依次抓取 `popularity`、`price_asc`、`price_desc`、`new_arrivals` 四个排序切片（实测 `rating` 与 `popularity` 结果重复，故默认不含 `rating`）；`--sorts a,b,c`（MCP：`sweepSorts` / `sorts`）可自定义并校验未知排序键（抛 `INVALID_ARGS`）。多切片结果会跨切片按 SKU 去重（保留自然位、按需排除广告），并在每行写入 `matched_sorts`（如 `popularity,price_asc`）。
+- 单排序受搜索/类目 10 页上限截断时，`coverageNote` 会提示改用 `--sweep-sorts`；多排序仍不足 `nbHits` 时也会给出覆盖比例提示。`coveragePct` / `coverageNote` / `sweepSorts` / `sortsFetched` 会一路透传到 `market-summary`、`new-winners`、JSON `meta` 与 XLSX `Meta` 表。
+
+### 快速 v3 PDP JSON API 与可续跑批量抓取
+- `noon pdp <sku>` 默认 `--mode auto`：优先调用 `GET /_vs/nc/mp-customer-catalog-api/api/v3/u/-/<SKU>/p/` 快速 v3 PDP JSON API（`dataSource: "catalog_v3_pdp_api"`，通常约 0.5 秒），返回完整 `specifications`、`allOffers`（同 SKU 多卖家报价）、`totalOffersCount` / `otherOffersCount` / `minOfferPrice` / `maxOfferPrice`、`groups`、`fbtOffers`、`bestSeller`、`aiOverview`；API 无 `product` 或非 WAF 错误时自动回退 SSR JSON-LD，兼容旧调用。`--fast` 强制 API 模式（无 `product` 直接抛 `UPSTREAM_HTTP_ERROR`），`--ssr` 强制 SSR JSON-LD（`dataSource: "pdp_ssr_ldjson"`，需要 `earliestReviewDate` 时使用）；`--no-carousels` 跳过 `pdp/carousels`。
+- `noon pdp --batch <file>`（MCP：`noon_pdp_batch`）串行批量抓取 PDP，支持 `.txt`（逐行、忽略空行与 `#` 注释）、`.csv`（`sku` / `SKU` / `product_url` 列）、`.json`（v1.1 `{ items }` / `{ winners }` 或 SKU/对象数组），也可直接传 `--skus s1,s2`（MCP：`skus` / `inputPath`）。
+- 批量默认 `checkpointPath = <out>.checkpoint.jsonl`（可用 `--checkpoint` / MCP `checkpointPath` 指定），每完成一个 SKU 立即追加一行 NDJSON `{ sku, ok, row, error }`；重跑时自动跳过已成功 SKU，`--no-resume`（MCP：`resume: false`）可禁用续跑。
+- 批量导出：XLSX 固定 4 张表 **`Products` / `Specifications` / `Offers` / `Meta`**；JSON 为 `{ meta, rows, specRowCount, offerRowCount }` 信封；单 SKU 非 WAF 失败会记录到 `errors` 并继续后续 SKU。
+- 任一 SKU 触发 `WAF_OR_CAPTCHA_BLOCKED`（403/429/CAPTCHA）立即中止剩余 SKU（0 重试），并在错误 `details.partialResult` 中附带已抓取行；CLI/MCP 若传了 `--out` / `outPath` 会先将已抓到的部分结果落盘，再返回带 `savedTo` 与 `checkpointPath` 的 WAF 错误信封，避免数据丢失。
+
 ## SQLite 时序快照
 
 默认数据库：`<NOON_HOME>/snapshots.sqlite`（`--db` 可覆盖）。4 张表：`snapshot_runs`、`product_snapshots`、`sku_first_seen`、`sku_seller_sightings`。
@@ -230,7 +270,7 @@ noon snapshot diff --query "SATA SSD" --site uae-en --source-type search --db ex
 
 ## MCP Server 接入
 
-`noon-mcp` 是薄层 stdio MCP Server，提供 15 个 `noon_*` 工具，复用常驻工作 Tab 与 FIFO 互斥锁；列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`；`noon_suggest` 支持 `fallback`；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封，XLSX 自动带 `Meta` 表。
+`noon-mcp` 是薄层 stdio MCP Server，提供 16 个 `noon_*` 工具（含 v1.2 新增 `noon_pdp_batch`），复用常驻工作 Tab 与 FIFO 互斥锁；列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`、`sweepSorts` / `sorts`；`noon_suggest` 支持 `fallback`；`noon_pdp` 支持 `mode` / `withCarousels`；`noon_pdp_batch` 支持 `skus` / `inputPath` / `checkpointPath` / `resume` 与 4 表 XLSX 导出；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封（批量 PDP 为 `{ meta, rows }`），XLSX 自动带 `Meta` 表。
 
 可直接复制的配置见 [`examples/mcp_config.json`](examples/mcp_config.json)，适用于 Claude Desktop / Cursor / Codex / Antigravity：
 
@@ -249,7 +289,7 @@ noon snapshot diff --query "SATA SSD" --site uae-en --source-type search --db ex
 
 > **客户端接入提示（WorkBuddy / Cursor / Claude Desktop 等）**：
 > - 手工编辑 `mcp.json` / `mcp_config.json` 后通常需要**完全重启客户端**才会重新加载。
-> - **WorkBuddy** 用户重启后，打开主界面 **「MCP 服务管理」→「我的 MCP」**，在 `noon-research` 条目下点击 **「信任」** 完成首次授权即可启用全部 15 个工具。
+> - **WorkBuddy** 用户重启后，打开主界面 **「MCP 服务管理」→「我的 MCP」**，在 `noon-research` 条目下点击 **「信任」** 完成首次授权即可启用全部 16 个工具。
 
 ## Skill 与 Antigravity Plugin
 
@@ -264,7 +304,7 @@ noon snapshot diff --query "SATA SSD" --site uae-en --source-type search --db ex
 
 ```powershell
 node --check bin/noon.mjs bin/noon-mcp.mjs src/cdp-client.mjs src/core/errors.mjs src/core/site-registry.mjs src/core/browser-manager.mjs src/core/noon-session.mjs src/core/noon-api.mjs src/core/analytics.mjs src/core/snapshot-store.mjs src/core/exporters.mjs
-npm test            # 一期 tests/offline.test.mjs + 二期/v1.1 tests/toolkit.test.mjs（全部离线，0 fail）
+npm test            # 一期 tests/offline.test.mjs + 二期/v1.1/v1.2 tests/toolkit.test.mjs（全部离线，0 fail）
 npm run test:phase1
 npm run test:toolkit
 ```
@@ -282,8 +322,8 @@ npm run export      # 一期样本导出
 ## 目录结构
 
 ```text
-bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.1 关键词/标题过滤/导出信封）
-bin/noon-mcp.mjs             stdio MCP Server（15 个 noon_* 工具）
+bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.2 多排序/PDP 批量/导出信封）
+bin/noon-mcp.mjs             stdio MCP Server（16 个 noon_* 工具）
 src/cdp-client.mjs           回环 CDP 客户端（stderr 日志，零 console.log）
 src/core/errors.mjs          错误码与统一信封
 src/core/site-registry.mjs   五站点注册表与类目/关键词/搜索 URL/SKU 统一解析
@@ -297,5 +337,5 @@ src/core/exporters.mjs       JSON 信封 / UTF-8 BOM CSV / XLSX（自动 Meta �
 plugin/noon-research/*
 examples/mcp_config.json
 tests/offline.test.mjs       一期 20 项离线测试
-tests/toolkit.test.mjs       二期 + v1.1 全套离线单元测试
+tests/toolkit.test.mjs       二期 + v1.1 + v1.2 全套离线单元测试
 ```
