@@ -1,6 +1,6 @@
 # Noon 多站电商调研工具包（CLI + MCP + Skill + SQLite）
 
-Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包。一套 `src/core/` 引擎同时驱动：
+Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.1.0**，新增真实关键词调研能力：类目/关键词/搜索 URL 统一解析、标题正则过滤、`effective_price` 实际成交价、品牌大小写归一、广告占比与 10 页上限检测、`suggest` 长短语回退、JSON 导出信封与 XLSX `Meta` 表）。一套 `src/core/` 引擎同时驱动：
 
 - **`noon` CLI**：统一 JSON 响应信封，支持 JSON / UTF-8 BOM CSV / ExcelJS XLSX 导出与大结果落盘。
 - **`noon-mcp` 薄层 stdio MCP Server**：基于官方 `@modelcontextprotocol/sdk` + `zod`，`stdout` 100% 纯净用于 JSON-RPC 帧通信。
@@ -36,7 +36,7 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 2. **拉取仓库、安装依赖、跑单测并注册命令**
    - `git clone https://github.com/KING-RENAISSANCE/noon-research-toolkit.git` 到合适目录（如 `~/noon-research-toolkit`）并进入目录（若目录已存在则 `git pull` 更新到最新）。
    - 执行 `npm install`（沿用本机现有网络环境，无需额外配置代理）。
-   - 执行 `npm test`，确认全部离线单元测试通过（应为 36/36 pass）。
+   - 执行 `npm test`，确认全部离线单元测试通过（0 fail）。
    - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON。
 
 3. **仅针对本机实际已安装的 Agent 客户端接入 Skill / MCP（未安装的客户端一律跳过，严禁为不存在的软件创建配置目录！）**
@@ -63,11 +63,11 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
      - **防呆提醒**：如果我用的是 **WorkBuddy**，加粗提醒我先**完全退出并重启 WorkBuddy**，再到主界面 **「MCP 服务管理」→「我的 MCP」** 对 `noon-research` 点一次 **「信任」**；如果是 Cursor / Claude Desktop 提醒重启一次；如果已全部就绪则直接告诉我「无需额外操作，现在就可以直接提问」。
    - **第二部分（接下来怎么用——直接给我 5 条可复制的大白话提问模板）**：
      - 参照仓库 `README.md` 的「安装完成后怎么用」，把下面 5 类场景整理成我可以直接复制改词发给你的提问示例：
-       1. **看任意类目格局 + 导 Excel**（强调：可以直接贴任意 Noon 类目链接，自动去掉广告位）
-       2. **找近 30 天新品黑马**（支持阿联酋 / 沙特 / 埃及切换）
-       3. **阿联酋 / 沙特 / 埃及三站跨国对比**
+       1. **看任意类目/关键词格局 + 导 Excel**（强调：可以直接贴任意 Noon 类目链接或搜索链接，也支持 `market-summary --query "关键词"`，自动去掉广告位，并可用 `--title-include`/`--title-exclude` 过滤标题）
+       2. **找近 30 天新品黑马**（支持类目或 `new-winners --query "关键词"`，阿联酋 / 沙特 / 埃及切换）
+       3. **阿联酋 / 沙特 / 埃及三站跨国对比**（类目或关键词均可）
        4. **扒竞品评论与差评痛点（VOC）**（强调：直接贴 SKU 或商品链接，自带阿语→英语翻译 + AI 摘要）
-       5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**
+       5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离）
      - 最后用 3 句防呆提示收尾：① 提问时带上「用 noon-research」或直接贴 Noon 链接最稳；② 专用 Chrome 窗口（独立于主浏览器）如果不小心关了，直接让你「启动 noon 专用浏览器」即可；③ 以后想更新工具，直接让你去仓库目录 `git pull` 并跑 `npm test`。
 ````
 
@@ -86,19 +86,19 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 > **小技巧**：提问时带上 **「用 noon-research」** 或直接贴 Noon 链接，AI 命中工具最稳。
 
 1. **看任意类目市场格局 + 导出 Excel（自动去广告位）**
-   > 用 noon-research 帮我分析这个 Noon 类目：`https://www.noon.com/uae-en/electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage/`，看前 2 页（去掉广告位），统计品牌份额 Top10、卖家 BuyBox 占比、价格区间和 BSR 分布，把商品明细导出到桌面的 `noon-storage.xlsx`。
+   > 用 noon-research 帮我分析这个 Noon 类目：`https://www.noon.com/uae-en/electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage/`（或者直接用关键词 `market-summary --query "sata ssd"`），看前 2 页（去掉广告位），统计品牌份额 Top10、卖家 BuyBox 占比、实际成交价 `effective_price` 区间和 BSR 分布，把商品明细导出到桌面的 `noon-storage.xlsx`。
 
 2. **挖近 30 天新品黑马（支持阿联酋 / 沙特 / 埃及）**
-   > 用 noon-research 帮我找 Noon 沙特站（`saudi-en`）`data-storage` 类目近 30 天新上架、评分 ≥ 4.0 且有小类目 BSR 排名的潜力新品。
+   > 用 noon-research 帮我找 Noon 沙特站（`saudi-en`）`data-storage` 类目（或关键词 `new-winners --query "sata ssd"`）近 30 天新上架、评分 ≥ 4.0 且有小类目 BSR 排名的潜力新品。
 
 3. **阿联酋 / 沙特 / 埃及三站跨国对比**
-   > 用 noon-research 对比 `ssd` 这个关键词在阿联酋（`uae-en`）、沙特（`saudi-en`）、埃及（`egypt-en`）三站的商品总数、热搜联想词和头部价格带，整理成对比表。
+   > 用 noon-research 对比 `ssd` 这个关键词在阿联酋（`uae-en`）、沙特（`saudi-en`）、埃及（`egypt-en`）三站的商品总数、`market-summary --query "ssd"` 的品牌份额、热搜联想词和头部实际成交价带，整理成对比表。
 
 4. **扒竞品评论与中东买家痛点（自带阿语→英语翻译 + AI 摘要）**
    > 用 noon-research 拉一下 SKU `N20674786A`（也可以直接贴任意 Noon 商品链接）的买家评论和官方 AI 摘要，总结中东买家最在意的优点和差评槽点。
 
 5. **长期盯盘（保存快照 + 跨天对比降价 / 涨榜 / 换卖家）**
-   > 用 noon-research 给阿联酋站 `data-storage` 保存一次快照；然后对比最近两次快照，告诉我哪些商品降价了、谁的 BSR 涨得最快、谁库存告急、谁换了 BuyBox 卖家，以及核心 SKU 近 90 天被多少个卖家跟卖过。
+   > 用 noon-research 给阿联酋站 `data-storage`（或关键词 `snapshot save --query "sata ssd"`）保存一次快照；然后对比最近两次快照，告诉我哪些商品降价了、谁的 BSR 涨得最快、谁库存告急、谁换了 BuyBox 卖家，以及核心 SKU 近 90 天被多少个卖家跟卖过。
 
 ### 第三步：遇到异常怎么处理？（防呆速查）
 
@@ -133,7 +133,7 @@ noon browser status     # 查看运行状态
 
 ## CLI 使用示例
 
-全局选项：`--site uae-en|uae-ar|saudi-en|saudi-ar|egypt-en`、`--cdp-port`、`--cdp-ws`、`--attach-default`、`--no-auto-launch`、`--db <sqlite>`、`--format json|csv|xlsx`、`--out <path>`、`--quiet`、`--help`、`--version`。
+全局选项：`--site uae-en|uae-ar|saudi-en|saudi-ar|egypt-en`、`--cdp-port`、`--cdp-ws`、`--attach-default`、`--no-auto-launch`、`--db <sqlite>`、`--format json|csv|xlsx`、`--out <path>`、`--json-array`、`--quiet`、`--help`、`--version`。
 
 所有命令输出统一 JSON 信封到 `stdout`（`ok=false` 时退出码非 0）：
 
@@ -157,18 +157,58 @@ noon category data-storage --site egypt-en --fulfillment all --pages 1
 
 # 关键词搜索 / 联想词
 noon search ssd --site uae-en
+noon search "https://www.noon.com/saudi-en/search/?q=SATA%20SSD"
 noon suggest ssd --site uae-en
+noon suggest "SATA Solid State Drive" --site uae-en --no-fallback
 
 # 商品详情与评论 VOC（含 AI 摘要）
 noon pdp N70139107V --site uae-en
+noon pdp N70139107V --site uae-en --out exports/pdp.json
 noon reviews N70139107V --site uae-en --verified --ratings 1,2,3 --with-ai-summary
 
-# 类目格局与新品黑马
+# 类目/关键词格局与新品黑马（支持 --query / --keyword / 搜索 URL）
 noon market-summary data-storage --site uae-en --pages 2
+noon market-summary --query "sata ssd" --site saudi-en --title-include "ssd" --title-exclude "portable"
 noon new-winners data-storage --site saudi-en --window 30_days --min-rating 4 --limit 25
+noon new-winners --query "sata ssd" --site uae-en --window 30_days --min-rating 4
+
+# 关键词快照（与类目快照按 sourceType + targetKey 隔离）
+noon snapshot save --query "SATA SSD" --site uae-en --db exports/noon.sqlite
+noon snapshot list --query "SATA SSD" --site uae-en --db exports/noon.sqlite
+noon snapshot diff --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 ```
 
-筛选参数：`--fulfillment all|rocket|express|global`、`--sort popularity|price_asc|price_desc`、`--new-arrivals 7_days|30_days|60_days`、`--price-drop 7_days|30_days|365_days`、`--brand <brand>`、`--partner <seller>`。
+筛选参数：`--fulfillment all|rocket|express|global`、`--sort popularity|price_asc|price_desc`、`--new-arrivals 7_days|30_days|60_days`、`--price-drop 7_days|30_days|365_days`、`--brand <brand>`、`--partner <seller>`、`--title-include <regex>`、`--title-exclude <regex>`（大小写不敏感，作用于商品标题 `name`）。
+
+## v1.1 关键词调研与关键语义（重要）
+
+### 关键词 / 类目 / 搜索 URL 统一目标解析
+- `market-summary`、`new-winners`、`snapshot save` 同时接受位置参数 `<slug-or-url>` 或 `--query "<keyword>"` / `--keyword "<keyword>"`，位置参数也可以直接贴 Noon 搜索链接（如 `https://www.noon.com/saudi-en/search/?q=SATA%20SSD`），自动提取关键词并推断站点（显式 `--site` 优先）。
+- `noon search <search-url>` 同样支持直接粘贴 Noon 搜索链接；缺少 `?q=` 时返回 `INVALID_ARGS` 并提示使用 `--query` 或 `noon search`。若把搜索链接传给 `noon category` 等类目命令，也会明确报错并提示改用关键词方式。
+- 搜索目标键统一为 `search:<小写、空白折叠后的关键词>`（例如 `search:sata ssd`），`snapshot list|diff` 支持 `--query`/`--keyword`、`--source-type category|search` 以及 `--target "search:SATA SSD"` 自动归一化。
+- 标题正则过滤：`--title-include` / `--title-exclude`（MCP: `titleInclude` / `titleExclude`）在去广告/去重之后执行；输出 `filteredOutCount` 与 `titleMatchSharePct`，同时保留抓取层原始 `rawRowCount`、`adCount`、`adSharePct` 不丢失。
+
+### 价格字段语义
+- `price`：原价 / 划线价；`sale_price`：促销价；`best_price`：平台历史最低价标签（经常为 `null`/空）。
+- **`effective_price`**（v1.1 新增，商品行和汇总均标注 `priceField: "effective_price (sale_price ?? price ?? best_price)"`）：实际成交价，按 `sale_price ?? price ?? best_price` 顺序取第一个非空值；做价格带/降价分析请优先使用它。
+
+### 品牌大小写归一
+- 原始 `brand` 字段保持不变；v1.1 在采集阶段新增 `brand_canonical`（并按 `brand.toLowerCase()` 折叠统计），自动把 `crucial` / `Crucial` / `CRUCIAL` 合并为同一品牌（如 `Crucial`），`sandisk` / `SanDisk` 合并为 `SanDisk`。
+- `market-summary` 输出 `brandNormalization: "case-folded"`、`unknownBrandCount` 与 `unknownBrandSharePct`；无品牌仍计入 `(unknown)` 以保证份额之和一致。
+- 规范化规则：优先出现次数最多的写法；次数相同时优先同时含大小写的写法（如 `Crucial`、`SanDisk`），其次含大写的写法，最后按字母序。
+
+### 广告占比与搜索 10 页上限
+- Noon 搜索结果广告位占比可能很高（实测常见 ~35%+）；采集结果提供 `adCount`、`adSharePct`、`organicRawCount = rawRowCount - adCount`，汇总时请优先看自然位 `organicUniqueSkuCount` 与 `organicRawCount`。
+- 搜索最多只能翻 1..10 页（`--pages 1..10`）。当响应 `nbHits > nbPages × effectivePerPage` 时（`effectivePerPage` 依次取 `hitsPerPage`、第一页命中数、50），`pagesCapped: true` 表示结果被页数上限截断，不能把 `nbHits` 当作已抓全量。
+
+### `suggest` 短词根行为与自动回退
+- Noon 联想词偏向短前缀/词根；多词长短语（如 `"SATA Solid State Drive"`）经常返回 0 条。此时返回 `hint` 并自动进行**最多 2 个有界候选**的顺序回退（3+ 词依次尝试前两个词、首词；2 词尝试首词），命中即停，结果写入 `fallbackQuery` / `fallbackCount` / `fallbackSuggestions`，原始 `suggestions` 仍为 `[]`。
+- 使用 `--no-fallback`（MCP: `fallback: false`）可关闭自动回退；回退请求同样遵守串行限频，遇 403/429/CAPTCHA/WAF 立即停止并抛出 `WAF_OR_CAPTCHA_BLOCKED`（绝不重试/绕过）。
+
+### 导出格式：JSON 信封与 XLSX `Meta` 表
+- CLI/MCP 导出 JSON 默认使用 **v1.1 信封**：列表型输出 `{ "meta": {...}, "items": [...] }`（`reviews` / `winners` / `categories` / `suggestions` / `snapshots` 对应各自 `listKey`），对象型输出（`market-summary`、`snapshot diff`、`doctor`、`pdp` 以及 MCP 对象结果）为 `{ "meta": {...}, "data": {...} }`。`meta` 含 `command`、`site`、`currency`、`sourceType`、`targetKey`、`query`、`rawRowCount`、`adCount`、`organicRawCount`、`adSharePct`、`pagesCapped`、`filteredOutCount`、`filters` 等。
+- 需要兼容旧版的裸数组 JSON（`items` 直接是数组）时，CLI 加 `--json-array`。
+- XLSX 导出在 `meta` 存在时自动追加 **`Meta` 工作表**（两列 `field` / `value`，嵌套对象如 `filters` 会 JSON 序列化）；若 `extraSheets` 已显式包含名为 `Meta` 的表则不会重复追加。`pdp --out pdp.json` 现在也可直接落盘。
 
 ## SQLite 时序快照
 
@@ -179,13 +219,18 @@ noon snapshot save data-storage --site uae-en --pages 2
 noon snapshot list --site uae-en --target data-storage
 noon snapshot diff --site uae-en --target data-storage
 noon snapshot history N70139107V --site uae-en --days 90
+
+# 关键词快照：sourceType='search'、targetKey='search:sata ssd'，与类目快照隔离
+noon snapshot save --query "SATA SSD" --site uae-en --db exports/noon.sqlite
+noon snapshot list --query "SATA SSD" --site uae-en --db exports/noon.sqlite
+noon snapshot diff --query "SATA SSD" --site uae-en --source-type search --db exports/noon.sqlite
 ```
 
-`snapshot diff` 输出新上榜/掉榜 SKU、价格变动、BSR 涨跌、评分数增量与日均评速、库存变化、BuyBox 卖家切换及 90 天跟卖卖家去重数。
+`snapshot diff` 输出 `sourceType`、新上榜/掉榜 SKU、价格变动、BSR 涨跌、评分数增量与日均评速、库存变化、BuyBox 卖家切换及 90 天跟卖卖家去重数；查找历史 run 时会按相同 `source_type` 隔离，避免类目与关键词快照混算。
 
 ## MCP Server 接入
 
-`noon-mcp` 是薄层 stdio MCP Server，提供 15 个 `noon_*` 工具，复用常驻工作 Tab 与 FIFO 互斥锁；列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。
+`noon-mcp` 是薄层 stdio MCP Server，提供 15 个 `noon_*` 工具，复用常驻工作 Tab 与 FIFO 互斥锁；列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`；`noon_suggest` 支持 `fallback`；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封，XLSX 自动带 `Meta` 表。
 
 可直接复制的配置见 [`examples/mcp_config.json`](examples/mcp_config.json)，适用于 Claude Desktop / Cursor / Codex / Antigravity：
 
@@ -218,8 +263,8 @@ noon snapshot history N70139107V --site uae-en --days 90
 ## 测试与校验
 
 ```powershell
-node --check bin/noon.mjs bin/noon-mcp.mjs src/*.mjs src/core/*.mjs
-npm test            # 一期 tests/offline.test.mjs + 二期 tests/toolkit.test.mjs
+node --check bin/noon.mjs bin/noon-mcp.mjs src/cdp-client.mjs src/core/errors.mjs src/core/site-registry.mjs src/core/browser-manager.mjs src/core/noon-session.mjs src/core/noon-api.mjs src/core/analytics.mjs src/core/snapshot-store.mjs src/core/exporters.mjs
+npm test            # 一期 tests/offline.test.mjs + 二期/v1.1 tests/toolkit.test.mjs（全部离线，0 fail）
 npm run test:phase1
 npm run test:toolkit
 ```
@@ -237,20 +282,20 @@ npm run export      # 一期样本导出
 ## 目录结构
 
 ```text
-bin/noon.mjs                 CLI 入口（14 类子命令，统一 JSON 信封）
+bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.1 关键词/标题过滤/导出信封）
 bin/noon-mcp.mjs             stdio MCP Server（15 个 noon_* 工具）
 src/cdp-client.mjs           回环 CDP 客户端（stderr 日志，零 console.log）
 src/core/errors.mjs          错误码与统一信封
-src/core/site-registry.mjs   五站点注册表与类目/SKU 归一化
+src/core/site-registry.mjs   五站点注册表与类目/关键词/搜索 URL/SKU 统一解析
 src/core/browser-manager.mjs 隔离 Chrome（端口 9333）与 CDP 解析
 src/core/noon-session.mjs    多站会话、FIFO 串行锁、限频与同源 fetch
-src/core/noon-api.mjs        类目/搜索/联想/详情/评论原子接口
-src/core/analytics.mjs       去广告去重、分位数、市场格局、新品黑马
+src/core/noon-api.mjs        类目/搜索/联想（含长短语回退）/详情/评论原子接口
+src/core/analytics.mjs       去广告去重、品牌归一、分位数、市场格局、新品黑马
 src/core/snapshot-store.mjs  node:sqlite WAL 时序快照库
-src/core/exporters.mjs       JSON / UTF-8 BOM CSV / XLSX 导出
+src/core/exporters.mjs       JSON 信封 / UTF-8 BOM CSV / XLSX（自动 Meta 表）
 .agents/skills/noon-research/SKILL.md
 plugin/noon-research/*
 examples/mcp_config.json
 tests/offline.test.mjs       一期 20 项离线测试
-tests/toolkit.test.mjs       二期全套离线测试
+tests/toolkit.test.mjs       二期 + v1.1 全套离线单元测试
 ```

@@ -7,7 +7,12 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
 import { ERROR_CODES, NoonToolError, makeOkEnvelope, makeErrorEnvelope } from '../src/core/errors.mjs';
-import { resolveSite } from '../src/core/site-registry.mjs';
+import {
+  resolveSite,
+  normalizeSearchTargetKey,
+  parseCatalogTarget,
+  parseSearchInput,
+} from '../src/core/site-registry.mjs';
 import {
   DEFAULT_ISOLATED_PORT,
   startManagedBrowser,
@@ -29,7 +34,7 @@ import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.0.0';
+let packageVersion = '1.1.0';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -45,23 +50,28 @@ Usage:
   noon category <slug-or-url> [--site uae-en] [--pages 1..10] [--fulfillment all|rocket|express|global]
        [--sort popularity|price_asc|price_desc] [--new-arrivals 7_days|30_days|60_days]
        [--price-drop 7_days|30_days|365_days] [--brand <b>] [--partner <p>]
+       [--title-include <regex>] [--title-exclude <regex>]
        [--exclude-ads] [--dedupe] [--format json|csv|xlsx] [--out <file>]
-  noon search <query> [same filters/export flags as category]
-  noon suggest <query> [--site uae-en]
-  noon pdp <sku-or-url> [--site uae-en]
+  noon search <query-or-search-url> [same filters/export flags as category]
+  noon suggest <query> [--site uae-en] [--no-fallback]
+  noon pdp <sku-or-url> [--site uae-en] [--format json|csv|xlsx] [--out <file>]
   noon reviews <sku> [--site uae-en] [--ratings 1,2,3] [--verified] [--sort time|high|low|helpful]
        [--grouped] [--with-ai-summary] [--format json|csv|xlsx] [--out <file>]
-  noon market-summary <slug-or-url> [--site uae-en] [--pages 1..10] [...]
-  noon new-winners <slug-or-url> [--site uae-en] [--window 30_days] [--min-rating 0] [--limit 25]
-  noon snapshot save <slug-or-url> [--site uae-en] [--pages 1..10] [--db <sqlite>]
-  noon snapshot list [--site <site>] [--target <target>] [--limit 20] [--db <sqlite>]
-  noon snapshot diff [--from <runId>] [--to <runId>] [--site <site>] [--target <target>] [--db <sqlite>]
+  noon market-summary [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
+       [--pages 1..10] [--title-include <regex>] [--title-exclude <regex>] [--format json|csv|xlsx] [--out <file>]
+  noon new-winners [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
+       [--window 30_days] [--min-rating 0] [--limit 25] [--title-include <regex>] [--title-exclude <regex>]
+  noon snapshot save [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en] [--pages 1..10] [--db <sqlite>]
+  noon snapshot list [--site <site>] [--target <target>] [--query <keyword>] [--keyword <keyword>]
+       [--source-type category|search] [--limit 20] [--db <sqlite>] [--format json|csv|xlsx] [--out <file>]
+  noon snapshot diff [--from <runId>] [--to <runId>] [--site <site>] [--target <target>]
+       [--query <keyword>] [--keyword <keyword>] [--source-type category|search] [--db <sqlite>] [--out <file>]
   noon snapshot history <sku> [--site <site>] [--days 90] [--db <sqlite>]
 
 Global options:
   --site <uae-en|uae-ar|saudi-en|saudi-ar|egypt-en>
   --cdp-port <port> --cdp-ws <ws://127.0.0.1:...> --attach-default --no-auto-launch
-  --db <sqlite-path> --format json|csv|xlsx --out <path> --quiet
+  --db <sqlite-path> --format json|csv|xlsx --out <path> --json-array --quiet
   --help --version
 
 Exit code is non-zero when the JSON envelope has ok=false.`;
@@ -102,6 +112,12 @@ const PARSE_OPTIONS = {
   'chrome-path': { type: 'string' },
   'start-url': { type: 'string' },
   timeout: { type: 'string' },
+  keyword: { type: 'string' },
+  'title-include': { type: 'string' },
+  'title-exclude': { type: 'string' },
+  'no-fallback': { type: 'boolean' },
+  'json-array': { type: 'boolean' },
+  'source-type': { type: 'string' },
 };
 
 function writeJson(value) {
@@ -170,11 +186,21 @@ function makeMeta(command, result, opts, extra = {}) {
     rawRowCount: result?.rawRowCount ?? (items ? items.length : null),
     uniqueSkuCount: result?.uniqueSkuCount ?? result?.organicUniqueSkuCount ?? null,
     adCount: result?.adCount ?? null,
+    organicRawCount: result?.organicRawCount ?? null,
+    adSharePct: result?.adSharePct ?? null,
+    sourceType: result?.sourceType ?? null,
+    targetKey: result?.targetKey ?? null,
+    query: result?.query ?? null,
+    fulfillment: result?.fulfillment ?? null,
+    filters: result?.filters ?? null,
+    pagesCapped: result?.pagesCapped ?? null,
+    filteredOutCount: result?.filteredOutCount ?? null,
+    titleMatchSharePct: result?.titleMatchSharePct ?? null,
     savedTo: extra.savedTo ?? null,
   };
 }
 
-async function maybeExport(opts, result, rows, sheetName) {
+async function maybeExport(opts, result, rows, sheetName, exportOptions = {}) {
   const outPath = opts.out;
   const format = resolveFormat(opts, outPath);
   if (format !== 'json' && !outPath) {
@@ -184,7 +210,20 @@ async function maybeExport(opts, result, rows, sheetName) {
     );
   }
   if (!outPath) return { savedTo: null };
-  const exported = await exportDataToFile(outPath, rows ?? result, { format, sheetName });
+  const command = exportOptions.command || sheetName || 'export';
+  const listKey = Object.prototype.hasOwnProperty.call(exportOptions, 'listKey')
+    ? exportOptions.listKey
+    : 'items';
+  const savedTarget = path.resolve(String(outPath));
+  const meta = makeMeta(command, result, opts, { savedTo: savedTarget });
+  const exported = await exportDataToFile(outPath, rows ?? result, {
+    format,
+    sheetName,
+    meta,
+    listKey,
+    jsonEnvelope: !opts['json-array'],
+    rawData: exportOptions.rawData ?? null,
+  });
   return { savedTo: exported.savedTo };
 }
 
@@ -211,7 +250,22 @@ function getCatalogOptions(opts, positionalSlug, siteKey) {
     partner: opts.partner,
     excludeAds: Boolean(opts['exclude-ads']),
     dedupe: Boolean(opts.dedupe),
+    titleInclude: opts['title-include'],
+    titleExclude: opts['title-exclude'],
   };
+}
+
+function resolveSnapshotTargetFilter(opts) {
+  const rawQuery = opts.query || opts.keyword;
+  let targetKey = opts.target || null;
+  let sourceType = opts['source-type'] || null;
+  if (rawQuery) {
+    targetKey = normalizeSearchTargetKey(rawQuery);
+    sourceType = sourceType || 'search';
+  } else if (targetKey && String(targetKey).startsWith('search:')) {
+    targetKey = normalizeSearchTargetKey(targetKey);
+  }
+  return { targetKey, sourceType };
 }
 
 async function runCommand(opts, positionals) {
@@ -262,13 +316,18 @@ async function runCommand(opts, positionals) {
       const store = new SnapshotStore(dbPath);
       try {
         const limit = parseNumberOption(opts.limit, 'limit') ?? 20;
+        const snapshotFilter = resolveSnapshotTargetFilter(opts);
         const snapshots = store.listSnapshots({
           site: opts.site,
-          targetKey: opts.target,
+          targetKey: snapshotFilter.targetKey,
+          sourceType: snapshotFilter.sourceType,
           limit,
         });
         const result = { snapshots, runs: snapshots, count: snapshots.length, dbPath: store.dbPath };
-        const exported = await maybeExport(opts, result, snapshots, 'Snapshots');
+        const exported = await maybeExport(opts, result, snapshots, 'Snapshots', {
+          command: 'snapshot list',
+          listKey: 'snapshots',
+        });
         const meta = makeMeta('snapshot list', result, opts, exported);
         return { envelope: makeOkEnvelope(meta, { ...result, savedTo: exported.savedTo }), exitCode: 0 };
       } finally {
@@ -280,13 +339,19 @@ async function runCommand(opts, positionals) {
       try {
         const fromRunId = parseNumberOption(opts.from, 'from');
         const toRunId = parseNumberOption(opts.to, 'to');
+        const snapshotFilter = resolveSnapshotTargetFilter(opts);
         const result = store.diffSnapshots({
           fromRunId,
           toRunId,
           site: opts.site,
-          targetKey: opts.target,
+          targetKey: snapshotFilter.targetKey,
+          sourceType: snapshotFilter.sourceType,
         });
-        const exported = await maybeExport(opts, result, [result], 'Diff');
+        const exported = await maybeExport(opts, result, [result], 'Diff', {
+          command: 'snapshot diff',
+          listKey: null,
+          rawData: result,
+        });
         const meta = makeMeta('snapshot diff', result, opts, exported);
         return { envelope: makeOkEnvelope(meta, result), exitCode: 0 };
       } finally {
@@ -302,7 +367,10 @@ async function runCommand(opts, positionals) {
       try {
         const days = parseNumberOption(opts.days, 'days') ?? 90;
         const result = store.getSkuHistory({ site: opts.site, sku, days });
-        const exported = await maybeExport(opts, result, result.snapshots, 'SkuHistory');
+        const exported = await maybeExport(opts, result, result.snapshots, 'SkuHistory', {
+          command: 'snapshot history',
+          listKey: 'snapshots',
+        });
         const meta = makeMeta('snapshot history', result, opts, exported);
         return { envelope: makeOkEnvelope(meta, result), exitCode: 0 };
       } finally {
@@ -310,12 +378,22 @@ async function runCommand(opts, positionals) {
       }
     }
     if (sub === 'save') {
-      const slug = positionals[2];
-      if (!slug) {
-        throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon snapshot save <slug-or-url> [--site <site>]');
-      }
+      const target = parseCatalogTarget({
+        target: positionals[2],
+        query: opts.query,
+        keyword: opts.keyword,
+      });
+      let savedItems = [];
       const result = await withSession(opts, async (session) => {
-        const catalog = await fetchCategory(session, getCatalogOptions(opts, slug));
+        const siteKey = opts.site || target.inferredSite || undefined;
+        const catalog =
+          target.sourceType === 'search'
+            ? await fetchSearch(session, {
+                ...getCatalogOptions(opts, target.query, siteKey),
+                query: target.query,
+              })
+            : await fetchCategory(session, getCatalogOptions(opts, target.slug, siteKey));
+        savedItems = catalog.items;
         const store = new SnapshotStore(dbPath);
         try {
           const saved = store.saveSnapshot({
@@ -335,19 +413,29 @@ async function runCommand(opts, positionals) {
             ...saved,
             site: catalog.site,
             currency: catalog.currency,
+            sourceType: catalog.sourceType,
+            query: catalog.query,
             targetKey: catalog.targetKey,
             nbHits: catalog.nbHits,
             nbPages: catalog.nbPages,
             pagesFetched: catalog.pagesFetched,
             rawRowCount: catalog.rawRowCount,
             adCount: catalog.adCount,
+            organicRawCount: catalog.organicRawCount,
+            adSharePct: catalog.adSharePct,
+            pagesCapped: catalog.pagesCapped,
+            filteredOutCount: catalog.filteredOutCount,
+            filters: catalog.filters,
             dbPath: store.dbPath,
           };
         } finally {
           store.close();
         }
       });
-      const exported = await maybeExport(opts, result, result.savedItems || [], 'Snapshot');
+      const exported = await maybeExport(opts, result, savedItems, 'Snapshot', {
+        command: 'snapshot save',
+        listKey: 'items',
+      });
       const meta = makeMeta('snapshot save', result, opts, exported);
       return { envelope: makeOkEnvelope(meta, result), exitCode: 0 };
     }
@@ -358,7 +446,11 @@ async function runCommand(opts, positionals) {
     const result = await withSession(opts, (session) =>
       runDoctor(session, { site: opts.site, dbPath: opts.db || defaultDbPath() }),
     );
-    const exported = await maybeExport(opts, result, [result], 'Doctor');
+    const exported = await maybeExport(opts, result, [result], 'Doctor', {
+      command: 'doctor',
+      listKey: null,
+      rawData: result,
+    });
     return { envelope: makeOkEnvelope(makeMeta('doctor', result, opts, exported), result), exitCode: 0 };
   }
 
@@ -366,7 +458,10 @@ async function runCommand(opts, positionals) {
     const result = await withSession(opts, (session) =>
       fetchCategories(session, { site: opts.site, query: opts.query }),
     );
-    const exported = await maybeExport(opts, result, result.categories, 'Categories');
+    const exported = await maybeExport(opts, result, result.categories, 'Categories', {
+      command: 'categories',
+      listKey: 'categories',
+    });
     const meta = makeMeta('categories', result, opts, exported);
     return { envelope: makeOkEnvelope(meta, result), exitCode: 0 };
   }
@@ -379,33 +474,59 @@ async function runCommand(opts, positionals) {
     const result = await withSession(opts, (session) =>
       fetchCategory(session, getCatalogOptions(opts, slug)),
     );
-    const exported = await maybeExport(opts, result, result.items, 'Products');
+    const exported = await maybeExport(opts, result, result.items, 'Products', {
+      command: 'category',
+      listKey: 'items',
+    });
     const meta = makeMeta('category', result, opts, exported);
     return { envelope: makeOkEnvelope(meta, { ...result, savedTo: exported.savedTo }), exitCode: 0 };
   }
 
   if (command === 'search') {
-    const query = positionals[1] ?? opts.query;
-    if (!query) {
-      throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon search <query> [--site <site>]');
+    const rawInput = positionals[1] ?? opts.query ?? opts.keyword;
+    if (!rawInput) {
+      throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon search <query-or-search-url> [--site <site>]');
     }
+    const parsedInput = parseSearchInput(rawInput);
+    const siteKey = opts.site || parsedInput.inferredSite || undefined;
     const result = await withSession(opts, (session) =>
-      fetchSearch(session, { ...getCatalogOptions(opts, query), query }),
+      fetchSearch(session, {
+        ...getCatalogOptions(opts, parsedInput.query, siteKey),
+        query: parsedInput.query,
+      }),
     );
-    const exported = await maybeExport(opts, result, result.items, 'Products');
+    const exported = await maybeExport(opts, result, result.items, 'Products', {
+      command: 'search',
+      listKey: 'items',
+    });
     const meta = makeMeta('search', result, opts, exported);
     return { envelope: makeOkEnvelope(meta, { ...result, savedTo: exported.savedTo }), exitCode: 0 };
   }
 
   if (command === 'suggest') {
-    const query = positionals[1] ?? opts.query;
+    const query = positionals[1] ?? opts.query ?? opts.keyword;
     if (!query) {
       throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon suggest <query> [--site <site>]');
     }
     const result = await withSession(opts, (session) =>
-      fetchSuggestions(session, { site: opts.site, query }),
+      fetchSuggestions(session, {
+        site: opts.site,
+        query,
+        fallback: !opts['no-fallback'],
+      }),
     );
-    const exported = await maybeExport(opts, result, result.suggestions.map((s) => ({ query: s })), 'Suggestions');
+    const suggestRows = result.suggestions.length
+      ? result.suggestions.map((s) => ({ query: s, isFallback: false }))
+      : (result.fallbackSuggestions || []).map((s) => ({
+          query: s,
+          isFallback: true,
+          fallbackQuery: result.fallbackQuery || null,
+        }));
+    const exported = await maybeExport(opts, result, suggestRows, 'Suggestions', {
+      command: 'suggest',
+      listKey: null,
+      rawData: result,
+    });
     return { envelope: makeOkEnvelope(makeMeta('suggest', result, opts, exported), result), exitCode: 0 };
   }
 
@@ -417,7 +538,19 @@ async function runCommand(opts, positionals) {
     const result = await withSession(opts, (session) =>
       fetchPdp(session, { site: opts.site, skuOrUrl }),
     );
-    return { envelope: makeOkEnvelope(makeMeta('pdp', result, opts), result), exitCode: 0 };
+    const exported = await maybeExport(opts, result, [result], 'PDP', {
+      command: 'pdp',
+      listKey: null,
+      rawData: result,
+    });
+    const meta = makeMeta('pdp', result, opts, exported);
+    return {
+      envelope: makeOkEnvelope(
+        meta,
+        exported.savedTo ? { ...result, savedTo: exported.savedTo } : result,
+      ),
+      exitCode: 0,
+    };
   }
 
   if (command === 'reviews') {
@@ -436,36 +569,89 @@ async function runCommand(opts, positionals) {
         withAiSummary: Boolean(opts['with-ai-summary']),
       }),
     );
-    const exported = await maybeExport(opts, result, result.reviews, 'Reviews');
+    const exported = await maybeExport(opts, result, result.reviews, 'Reviews', {
+      command: 'reviews',
+      listKey: 'reviews',
+    });
     const meta = makeMeta('reviews', result, opts, exported);
     return { envelope: makeOkEnvelope(meta, { ...result, savedTo: exported.savedTo }), exitCode: 0 };
   }
 
   if (command === 'market-summary') {
-    const slug = positionals[1];
-    if (!slug) {
-      throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon market-summary <slug-or-url> [--site <site>]');
-    }
-    const result = await withSession(opts, async (session) => {
-      const catalog = await fetchCategory(session, getCatalogOptions(opts, slug));
-      const summary = computeMarketSummary(catalog);
-      return { ...summary, capturedAtUtc: catalog.capturedAtUtc, nbHits: catalog.nbHits, nbPages: catalog.nbPages, pagesFetched: catalog.pagesFetched, rawRowCount: catalog.rawRowCount, adCount: catalog.adCount };
+    const target = parseCatalogTarget({
+      target: positionals[1],
+      query: opts.query,
+      keyword: opts.keyword,
     });
-    const exported = await maybeExport(opts, result, [result], 'MarketSummary');
+    const result = await withSession(opts, async (session) => {
+      const siteKey = opts.site || target.inferredSite || undefined;
+      const summaryCatalogOptions = {
+        ...getCatalogOptions(
+          opts,
+          target.sourceType === 'search' ? target.query : target.slug,
+          siteKey,
+        ),
+        excludeAds: true,
+        dedupe: true,
+      };
+      const catalog =
+        target.sourceType === 'search'
+          ? await fetchSearch(session, {
+              ...summaryCatalogOptions,
+              query: target.query,
+            })
+          : await fetchCategory(session, summaryCatalogOptions);
+      const summary = computeMarketSummary(catalog);
+      return {
+        ...summary,
+        capturedAtUtc: catalog.capturedAtUtc,
+        nbHits: catalog.nbHits,
+        nbPages: catalog.nbPages,
+        pagesFetched: catalog.pagesFetched,
+        rawRowCount: catalog.rawRowCount,
+        adCount: catalog.adCount,
+        organicRawCount: catalog.organicRawCount,
+        adSharePct: catalog.adSharePct,
+        pagesCapped: catalog.pagesCapped,
+        filteredOutCount: catalog.filteredOutCount,
+        titleMatchSharePct: catalog.titleMatchSharePct,
+        filters: catalog.filters,
+        query: catalog.query,
+        sourceType: catalog.sourceType,
+        targetKey: catalog.targetKey,
+      };
+    });
+    const exported = await maybeExport(opts, result, [result], 'MarketSummary', {
+      command: 'market-summary',
+      listKey: null,
+      rawData: result,
+    });
     return { envelope: makeOkEnvelope(makeMeta('market-summary', result, opts, exported), result), exitCode: 0 };
   }
 
   if (command === 'new-winners') {
-    const slug = positionals[1];
-    if (!slug) {
-      throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon new-winners <slug-or-url> [--site <site>] [--window 30_days]');
-    }
+    const target = parseCatalogTarget({
+      target: positionals[1],
+      query: opts.query,
+      keyword: opts.keyword,
+    });
     const windowName = opts.window || '30_days';
     const result = await withSession(opts, async (session) => {
-      const catalog = await fetchCategory(session, {
-        ...getCatalogOptions(opts, slug),
+      const siteKey = opts.site || target.inferredSite || undefined;
+      const catalogOptions = {
+        ...getCatalogOptions(
+          opts,
+          target.sourceType === 'search' ? target.query : target.slug,
+          siteKey,
+        ),
+        excludeAds: true,
+        dedupe: true,
         newArrivals: windowName,
-      });
+      };
+      const catalog =
+        target.sourceType === 'search'
+          ? await fetchSearch(session, { ...catalogOptions, query: target.query })
+          : await fetchCategory(session, catalogOptions);
       const winners = findNewWinners(catalog, {
         minRating: parseNumberOption(opts['min-rating'], 'min-rating') ?? 0,
         limit: parseNumberOption(opts.limit, 'limit') ?? 25,
@@ -477,10 +663,15 @@ async function runCommand(opts, positionals) {
         nbPages: catalog.nbPages,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        organicRawCount: catalog.organicRawCount,
+        adSharePct: catalog.adSharePct,
         fulfillment: catalog.fulfillment,
       };
     });
-    const exported = await maybeExport(opts, result, result.winners, 'NewWinners');
+    const exported = await maybeExport(opts, result, result.winners, 'NewWinners', {
+      command: 'new-winners',
+      listKey: 'winners',
+    });
     const meta = makeMeta('new-winners', result, opts, exported);
     return { envelope: makeOkEnvelope(meta, { ...result, savedTo: exported.savedTo }), exitCode: 0 };
   }

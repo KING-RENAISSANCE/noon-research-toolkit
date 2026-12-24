@@ -5,9 +5,17 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { ERROR_CODES, NoonToolError, makeOkEnvelope, makeErrorEnvelope } from '../src/core/errors.mjs';
-import { resolveSite, normalizeSkuInput } from '../src/core/site-registry.mjs';
+import {
+  resolveSite,
+  normalizeSkuInput,
+  normalizeSearchTargetKey,
+  parseCatalogTarget,
+} from '../src/core/site-registry.mjs';
 import {
   DEFAULT_ISOLATED_PORT,
   startManagedBrowser,
@@ -27,7 +35,13 @@ import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs'
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 
-const VERSION = '1.0.0';
+const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
+let VERSION = '1.1.0';
+try {
+  VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
+} catch {
+  // keep fallback
+}
 const MAX_INLINE_LIMIT = 50;
 const DEFAULT_INLINE_LIMIT = 20;
 
@@ -94,8 +108,46 @@ function metaFor(command, result, args = {}, extra = {}) {
     rawRowCount: result?.rawRowCount ?? (items ? items.length : null),
     uniqueSkuCount: result?.uniqueSkuCount ?? result?.organicUniqueSkuCount ?? null,
     adCount: result?.adCount ?? null,
+    organicRawCount: result?.organicRawCount ?? null,
+    adSharePct: result?.adSharePct ?? null,
+    sourceType: result?.sourceType ?? null,
+    targetKey: result?.targetKey ?? null,
+    query: result?.query ?? null,
+    fulfillment: result?.fulfillment ?? null,
+    filters: result?.filters ?? null,
+    pagesCapped: result?.pagesCapped ?? null,
+    filteredOutCount: result?.filteredOutCount ?? null,
+    titleMatchSharePct: result?.titleMatchSharePct ?? null,
     savedTo: extra.savedTo ?? null,
   };
+}
+
+function buildExportMeta(command, result, args) {
+  return {
+    ...metaFor(command, result, args),
+    sourceType: result?.sourceType ?? null,
+    targetKey: result?.targetKey ?? null,
+    query: result?.query ?? null,
+    fulfillment: result?.fulfillment ?? null,
+    filters: result?.filters ?? null,
+    organicRawCount: result?.organicRawCount ?? null,
+    adSharePct: result?.adSharePct ?? null,
+    pagesCapped: result?.pagesCapped ?? null,
+    filteredOutCount: result?.filteredOutCount ?? null,
+  };
+}
+
+function resolveSnapshotFilter(args = {}) {
+  const rawQuery = args.query || args.keyword;
+  let targetKey = args.targetKey || args.target || null;
+  let sourceType = args.sourceType || null;
+  if (rawQuery) {
+    targetKey = normalizeSearchTargetKey(rawQuery);
+    sourceType = sourceType || 'search';
+  } else if (targetKey && String(targetKey).startsWith('search:')) {
+    targetKey = normalizeSearchTargetKey(targetKey);
+  }
+  return { targetKey, sourceType };
 }
 
 function clampInlineLimit(value) {
@@ -115,16 +167,41 @@ function guessFormat(format, outPath) {
   return 'json';
 }
 
-async function truncateListResult(result, listKey, args) {
+async function exportSingleResult(result, args, command, sheetName) {
+  if (!args.outPath) return { savedTo: null };
+  const format = guessFormat(args.format, args.outPath);
+  const meta = {
+    ...buildExportMeta(command, result, args),
+    savedTo: path.resolve(String(args.outPath)),
+  };
+  const exported = await exportDataToFile(args.outPath, [result], {
+    format,
+    sheetName,
+    meta,
+    listKey: null,
+    jsonEnvelope: true,
+    rawData: result,
+  });
+  return { savedTo: exported.savedTo };
+}
+
+async function truncateListResult(result, listKey, args, command = null) {
   const inlineLimit = clampInlineLimit(args.inlineLimit);
   const data = { ...result };
   const fullList = Array.isArray(result?.[listKey]) ? result[listKey] : null;
   let savedTo = null;
   if (args.outPath) {
     const format = guessFormat(args.format, args.outPath);
+    const meta = {
+      ...buildExportMeta(command || listKey, result, args),
+      savedTo: path.resolve(String(args.outPath)),
+    };
     const exported = await exportDataToFile(args.outPath, fullList || result, {
       format,
       sheetName: listKey === 'reviews' ? 'Reviews' : 'Products',
+      meta,
+      listKey,
+      jsonEnvelope: true,
     });
     savedTo = exported.savedTo;
   }
@@ -172,6 +249,8 @@ const catalogShape = {
   partner: z.string().optional(),
   excludeAds: z.boolean().optional(),
   dedupe: z.boolean().optional(),
+  titleInclude: z.string().optional().describe('Case-insensitive regex filter: keep products whose name matches'),
+  titleExclude: z.string().optional().describe('Case-insensitive regex filter: drop products whose name matches'),
   inlineLimit: z.coerce.number().int().min(1).max(MAX_INLINE_LIMIT).optional().describe('Max rows inline (default 20, max 50)'),
   outPath: z.string().optional().describe('Optional file path (.json/.csv/.xlsx) for full data'),
   format: z.enum(['json', 'csv', 'xlsx']).optional(),
@@ -189,6 +268,8 @@ function catalogOptions(args, extra = {}) {
     partner: args.partner,
     excludeAds: Boolean(args.excludeAds),
     dedupe: Boolean(args.dedupe),
+    titleInclude: args.titleInclude,
+    titleExclude: args.titleExclude,
     ...extra,
   };
 }
@@ -266,7 +347,7 @@ server.registerTool(
     toolHandler('categories', args, async () => {
       const session = await getSession();
       const result = await fetchCategories(session, { site: args.site, query: args.query });
-      const { data, savedTo } = await truncateListResult(result, 'categories', args);
+      const { data, savedTo } = await truncateListResult(result, 'categories', args, 'categories');
       return { data, metaExtra: { savedTo } };
     }),
 );
@@ -284,7 +365,7 @@ server.registerTool(
     toolHandler('category', args, async () => {
       const session = await getSession();
       const result = await fetchCategory(session, catalogOptions(args, { slugOrUrl: args.slugOrUrl }));
-      const { data, savedTo } = await truncateListResult(result, 'items', args);
+      const { data, savedTo } = await truncateListResult(result, 'items', args, 'category');
       return { data, metaExtra: { savedTo } };
     }),
 );
@@ -294,7 +375,7 @@ server.registerTool(
   {
     description: 'Keyword search on a Noon site with filters, ad exclusion/dedupe and optional full-data export.',
     inputSchema: {
-      query: z.string().describe('Search keyword'),
+      query: z.string().describe('Search keyword or Noon search URL containing ?q=...'),
       ...catalogShape,
     },
   },
@@ -302,7 +383,7 @@ server.registerTool(
     toolHandler('search', args, async () => {
       const session = await getSession();
       const result = await fetchSearch(session, catalogOptions(args, { query: args.query }));
-      const { data, savedTo } = await truncateListResult(result, 'items', args);
+      const { data, savedTo } = await truncateListResult(result, 'items', args, 'search');
       return { data, metaExtra: { savedTo } };
     }),
 );
@@ -310,16 +391,21 @@ server.registerTool(
 server.registerTool(
   'noon_suggest',
   {
-    description: 'Fetch real-time Noon search suggestions for a keyword.',
+    description: 'Fetch real-time Noon search suggestions for a keyword (long multi-word phrases return a hint and bounded short-root fallback).',
     inputSchema: {
       query: z.string().describe('Search keyword for suggestions'),
       site: z.string().optional(),
+      fallback: z.boolean().optional().describe('Auto-fallback to short prefix roots on 0-hit multi-word phrases (default true)'),
     },
   },
   async (args) =>
     toolHandler('suggest', args, async () => {
       const session = await getSession();
-      const data = await fetchSuggestions(session, { site: args.site, query: args.query });
+      const data = await fetchSuggestions(session, {
+        site: args.site,
+        query: args.query,
+        fallback: args.fallback ?? true,
+      });
       return { data };
     }),
 );
@@ -370,7 +456,7 @@ server.registerTool(
         grouped: args.grouped,
         withAiSummary: Boolean(args.withAiSummary),
       });
-      const { data, savedTo } = await truncateListResult(result, 'reviews', args);
+      const { data, savedTo } = await truncateListResult(result, 'reviews', args, 'reviews');
       return { data, metaExtra: { savedTo } };
     }),
 );
@@ -378,16 +464,43 @@ server.registerTool(
 server.registerTool(
   'noon_market_summary',
   {
-    description: 'Fetch category pages and compute a market summary: total hits, ad share, brand/seller Top 10 share, price quantiles, fulfillment, BSR, ratings and low stock.',
+    description: 'Fetch category or keyword search pages and compute a market summary: total hits, ad share, brand/seller Top 10 share, price quantiles, fulfillment, BSR, ratings and low stock.',
     inputSchema: {
-      slugOrUrl: z.string().describe('Category slug or full Noon category URL'),
+      slugOrUrl: z.string().optional().describe('Category slug or full Noon category URL (optional when query/keyword is provided)'),
+      query: z.string().optional().describe('Keyword search query or Noon search URL containing ?q=...'),
+      keyword: z.string().optional().describe('Alias for query'),
       ...catalogShape,
     },
   },
   async (args) =>
     toolHandler('market-summary', args, async () => {
       const session = await getSession();
-      const catalog = await fetchCategory(session, catalogOptions(args, { slugOrUrl: args.slugOrUrl }));
+      const target = parseCatalogTarget({
+        target: args.slugOrUrl,
+        query: args.query,
+        keyword: args.keyword,
+      });
+      const siteKey = args.site || target.inferredSite || undefined;
+      const catalog =
+        target.sourceType === 'search'
+          ? await fetchSearch(
+              session,
+              catalogOptions(args, {
+                site: siteKey,
+                query: target.query,
+                excludeAds: true,
+                dedupe: true,
+              }),
+            )
+          : await fetchCategory(
+              session,
+              catalogOptions(args, {
+                site: siteKey,
+                slugOrUrl: target.slug,
+                excludeAds: true,
+                dedupe: true,
+              }),
+            );
       const summary = computeMarketSummary(catalog);
       const data = {
         ...summary,
@@ -397,17 +510,30 @@ server.registerTool(
         pagesFetched: catalog.pagesFetched,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        organicRawCount: catalog.organicRawCount,
+        adSharePct: catalog.adSharePct,
+        pagesCapped: catalog.pagesCapped,
+        filteredOutCount: catalog.filteredOutCount,
+        titleMatchSharePct: catalog.titleMatchSharePct,
+        filters: catalog.filters,
+        query: catalog.query,
+        sourceType: catalog.sourceType,
+        targetKey: catalog.targetKey,
       };
-      return { data };
+      const { savedTo } = await exportSingleResult(data, args, 'market-summary', 'MarketSummary');
+      if (savedTo) data.savedTo = savedTo;
+      return { data, metaExtra: { savedTo } };
     }),
 );
 
 server.registerTool(
   'noon_new_winners',
   {
-    description: 'Find new-arrival breakout products in a category using a new_arrivals window, organic dedupe and BSR/rating ranking.',
+    description: 'Find new-arrival breakout products in a category or keyword search using a new_arrivals window, organic dedupe and BSR/rating ranking.',
     inputSchema: {
-      slugOrUrl: z.string().describe('Category slug or full Noon category URL'),
+      slugOrUrl: z.string().optional().describe('Category slug or full Noon category URL (optional when query/keyword is provided)'),
+      query: z.string().optional().describe('Keyword search query or Noon search URL containing ?q=...'),
+      keyword: z.string().optional().describe('Alias for query'),
       window: z.string().optional().describe('New arrivals window: 7_days, 30_days, 60_days (default 30_days)'),
       minRating: z.coerce.number().optional(),
       limit: z.coerce.number().int().min(1).max(200).optional(),
@@ -417,11 +543,35 @@ server.registerTool(
   async (args) =>
     toolHandler('new-winners', args, async () => {
       const session = await getSession();
+      const target = parseCatalogTarget({
+        target: args.slugOrUrl,
+        query: args.query,
+        keyword: args.keyword,
+      });
+      const siteKey = args.site || target.inferredSite || undefined;
       const windowName = args.window || '30_days';
-      const catalog = await fetchCategory(
-        session,
-        catalogOptions(args, { slugOrUrl: args.slugOrUrl, newArrivals: windowName }),
-      );
+      const catalog =
+        target.sourceType === 'search'
+          ? await fetchSearch(
+              session,
+              catalogOptions(args, {
+                site: siteKey,
+                query: target.query,
+                excludeAds: true,
+                dedupe: true,
+                newArrivals: windowName,
+              }),
+            )
+          : await fetchCategory(
+              session,
+              catalogOptions(args, {
+                site: siteKey,
+                slugOrUrl: target.slug,
+                excludeAds: true,
+                dedupe: true,
+                newArrivals: windowName,
+              }),
+            );
       const winners = findNewWinners(catalog, {
         minRating: args.minRating ?? 0,
         limit: args.limit ?? 25,
@@ -433,8 +583,11 @@ server.registerTool(
         nbPages: catalog.nbPages,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        organicRawCount: catalog.organicRawCount,
+        adSharePct: catalog.adSharePct,
+        fulfillment: catalog.fulfillment,
       };
-      const { data, savedTo } = await truncateListResult(result, 'winners', args);
+      const { data, savedTo } = await truncateListResult(result, 'winners', args, 'new-winners');
       return { data, metaExtra: { savedTo } };
     }),
 );
@@ -447,6 +600,7 @@ server.registerTool(
       slugOrUrl: z.string().optional().describe('Category slug or full Noon category URL'),
       target: z.string().optional().describe('Alias for slugOrUrl'),
       query: z.string().optional().describe('If provided, save a keyword search snapshot instead of a category'),
+      keyword: z.string().optional().describe('Alias for query'),
       dbPath: z.string().optional(),
       db: z.string().optional(),
       inlineLimit: catalogShape.inlineLimit,
@@ -458,16 +612,22 @@ server.registerTool(
   async (args) =>
     toolHandler('snapshot save', args, async () => {
       const session = await getSession();
-      const target = args.slugOrUrl || args.target;
-      if (!target && !args.query) {
-        throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'slugOrUrl (or query) is required for noon_snapshot_save.');
-      }
-      let catalog;
-      if (args.query) {
-        catalog = await fetchSearch(session, catalogOptions(args, { query: args.query }));
-      } else {
-        catalog = await fetchCategory(session, catalogOptions(args, { slugOrUrl: target }));
-      }
+      const target = parseCatalogTarget({
+        target: args.slugOrUrl || args.target,
+        query: args.query,
+        keyword: args.keyword,
+      });
+      const siteKey = args.site || target.inferredSite || undefined;
+      const catalog =
+        target.sourceType === 'search'
+          ? await fetchSearch(
+              session,
+              catalogOptions(args, { site: siteKey, query: target.query }),
+            )
+          : await fetchCategory(
+              session,
+              catalogOptions(args, { site: siteKey, slugOrUrl: target.slug }),
+            );
       const store = new SnapshotStore(args.dbPath || args.db || defaultDbPath());
       try {
         const saved = store.saveSnapshot({
@@ -487,15 +647,39 @@ server.registerTool(
           ...saved,
           site: catalog.site,
           currency: catalog.currency,
+          sourceType: catalog.sourceType,
+          query: catalog.query,
           targetKey: catalog.targetKey,
           nbHits: catalog.nbHits,
           nbPages: catalog.nbPages,
           pagesFetched: catalog.pagesFetched,
           rawRowCount: catalog.rawRowCount,
           adCount: catalog.adCount,
+          organicRawCount: catalog.organicRawCount,
+          adSharePct: catalog.adSharePct,
+          pagesCapped: catalog.pagesCapped,
+          filteredOutCount: catalog.filteredOutCount,
+          filters: catalog.filters,
           dbPath: store.dbPath,
         };
-        return { data };
+        let savedTo = null;
+        if (args.outPath) {
+          const format = guessFormat(args.format, args.outPath);
+          const meta = {
+            ...buildExportMeta('snapshot save', data, args),
+            savedTo: path.resolve(String(args.outPath)),
+          };
+          const exported = await exportDataToFile(args.outPath, catalog.items, {
+            format,
+            sheetName: 'Snapshot',
+            meta,
+            listKey: 'items',
+            jsonEnvelope: true,
+          });
+          savedTo = exported.savedTo;
+          data.savedTo = savedTo;
+        }
+        return { data, metaExtra: { savedTo } };
       } finally {
         store.close();
       }
@@ -511,6 +695,8 @@ server.registerTool(
       targetKey: z.string().optional(),
       target: z.string().optional(),
       sourceType: z.string().optional(),
+      query: z.string().optional().describe('Keyword query; resolves targetKey to normalized search:<keyword>'),
+      keyword: z.string().optional().describe('Alias for query'),
       limit: z.coerce.number().int().min(1).max(500).optional(),
       dbPath: z.string().optional(),
       db: z.string().optional(),
@@ -520,10 +706,11 @@ server.registerTool(
     toolHandler('snapshot list', args, async () => {
       const store = new SnapshotStore(args.dbPath || args.db || defaultDbPath());
       try {
+        const filter = resolveSnapshotFilter(args);
         const snapshots = store.listSnapshots({
           site: args.site,
-          targetKey: args.targetKey || args.target,
-          sourceType: args.sourceType,
+          targetKey: filter.targetKey,
+          sourceType: filter.sourceType,
           limit: args.limit ?? 20,
         });
         const data = { snapshots, runs: snapshots, count: snapshots.length, dbPath: store.dbPath };
@@ -544,6 +731,9 @@ server.registerTool(
       site: z.string().optional(),
       targetKey: z.string().optional(),
       target: z.string().optional(),
+      sourceType: z.string().optional(),
+      query: z.string().optional().describe('Keyword query; resolves targetKey to normalized search:<keyword>'),
+      keyword: z.string().optional().describe('Alias for query'),
       dbPath: z.string().optional(),
       db: z.string().optional(),
     },
@@ -552,11 +742,13 @@ server.registerTool(
     toolHandler('snapshot diff', args, async () => {
       const store = new SnapshotStore(args.dbPath || args.db || defaultDbPath());
       try {
+        const filter = resolveSnapshotFilter(args);
         const data = store.diffSnapshots({
           fromRunId: args.fromRunId,
           toRunId: args.toRunId,
           site: args.site,
-          targetKey: args.targetKey || args.target,
+          targetKey: filter.targetKey,
+          sourceType: filter.sourceType,
         });
         return { data };
       } finally {

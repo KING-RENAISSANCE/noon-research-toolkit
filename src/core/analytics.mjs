@@ -26,6 +26,75 @@ export function effectivePrice(item) {
   return null;
 }
 
+function hasUpper(label) {
+  return /[A-Z]/.test(label);
+}
+
+function hasLower(label) {
+  return /[a-z]/.test(label);
+}
+
+export function canonicalizeBrandLabel(variantsMap) {
+  let entries = [];
+  if (variantsMap instanceof Map) {
+    entries = Array.from(variantsMap.entries());
+  } else if (Array.isArray(variantsMap)) {
+    entries = variantsMap.map((entry) =>
+      Array.isArray(entry) ? [entry[0], entry[1]] : [entry, 1],
+    );
+  } else if (variantsMap && typeof variantsMap === 'object') {
+    entries = Object.entries(variantsMap);
+  }
+  const ranked = entries
+    .map(([label, count]) => ({
+      label: String(label),
+      count: Number.isFinite(Number(count)) ? Number(count) : 0,
+    }))
+    .filter((entry) => entry.label !== '');
+  if (!ranked.length) return null;
+  ranked.sort((a, b) => {
+    if (b.count !== a.count) return b.count - a.count;
+    const aMixed = hasUpper(a.label) && hasLower(a.label) ? 1 : 0;
+    const bMixed = hasUpper(b.label) && hasLower(b.label) ? 1 : 0;
+    if (bMixed !== aMixed) return bMixed - aMixed;
+    const aUpper = hasUpper(a.label) ? 1 : 0;
+    const bUpper = hasUpper(b.label) ? 1 : 0;
+    if (bUpper !== aUpper) return bUpper - aUpper;
+    if (a.label < b.label) return -1;
+    if (a.label > b.label) return 1;
+    return 0;
+  });
+  return ranked[0].label;
+}
+
+export function applyCanonicalBrands(items) {
+  const list = Array.isArray(items) ? items : [];
+  const variantsByKey = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rawBrand = typeof item.brand === 'string' ? item.brand.trim() : '';
+    if (!rawBrand) continue;
+    const key = rawBrand.toLowerCase();
+    if (!variantsByKey.has(key)) variantsByKey.set(key, new Map());
+    const variants = variantsByKey.get(key);
+    variants.set(rawBrand, (variants.get(rawBrand) || 0) + 1);
+  }
+  const canonicalByKey = new Map();
+  for (const [key, variants] of variantsByKey.entries()) {
+    canonicalByKey.set(key, canonicalizeBrandLabel(variants));
+  }
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rawBrand = typeof item.brand === 'string' ? item.brand.trim() : '';
+    if (!rawBrand) {
+      item.brand_canonical = null;
+      continue;
+    }
+    item.brand_canonical = canonicalByKey.get(rawBrand.toLowerCase()) ?? rawBrand;
+  }
+  return list;
+}
+
 export function dedupeProducts(items, { excludeAds = false } = {}) {
   const list = Array.isArray(items) ? items : [];
   const rawCount = list.length;
@@ -107,16 +176,46 @@ function rankShare(counts, total, keyName) {
 export function computeMarketSummary(catalogResult) {
   const result = catalogResult && typeof catalogResult === 'object' ? catalogResult : {};
   const rawItems = Array.isArray(result.items) ? result.items : [];
-  const { items: organic, rawCount, adCount, duplicateCount } = dedupeProducts(rawItems, {
+  const dedupeStats = dedupeProducts(rawItems, {
     excludeAds: true,
   });
+  const organic = dedupeStats.items;
+  const duplicateCount =
+    result.dedupe || result.excludeAds
+      ? (result.duplicateCount ?? dedupeStats.duplicateCount)
+      : dedupeStats.duplicateCount;
   const uniqueCount = organic.length;
+  const hasFetchMeta = result.rawRowCount !== undefined;
+  const fetchedRawRowCount = hasFetchMeta
+    ? (result.rawRowCount ?? dedupeStats.rawCount)
+    : dedupeStats.rawCount;
+  const fetchedAdCount = hasFetchMeta
+    ? (result.adCount ?? dedupeStats.adCount)
+    : dedupeStats.adCount;
+  const organicRawCount = fetchedRawRowCount - fetchedAdCount;
+  const adSharePct =
+    fetchedRawRowCount > 0 ? Math.round((fetchedAdCount / fetchedRawRowCount) * 10000) / 100 : 0;
 
   const brandCounts = new Map();
+  const brandVariantsByKey = new Map();
+  for (const item of organic) {
+    const rawBrand =
+      item?.brand === null || item?.brand === undefined ? '' : String(item.brand).trim();
+    if (!rawBrand) continue;
+    const key = rawBrand.toLowerCase();
+    if (!brandVariantsByKey.has(key)) brandVariantsByKey.set(key, new Map());
+    const variants = brandVariantsByKey.get(key);
+    variants.set(rawBrand, (variants.get(rawBrand) || 0) + 1);
+  }
+  const canonicalBrandByKey = new Map();
+  for (const [key, variants] of brandVariantsByKey.entries()) {
+    canonicalBrandByKey.set(key, canonicalizeBrandLabel(variants));
+  }
   const sellerCounts = new Map();
   const fulfillmentCounts = new Map();
   const ratingBuckets = { '4.5-5': 0, '4.0-4.49': 0, '3.5-3.99': 0, 'below-3.5': 0, unrated: 0 };
   const prices = [];
+  let unknownBrandCount = 0;
   let withBsr = 0;
   let withRating = 0;
   let ratingValueSum = 0;
@@ -130,7 +229,15 @@ export function computeMarketSummary(catalogResult) {
   const topBsr = [];
 
   for (const item of organic) {
-    const brand = item.brand || '(unknown)';
+    const rawBrand =
+      item?.brand === null || item?.brand === undefined ? '' : String(item.brand).trim();
+    let brand;
+    if (!rawBrand) {
+      brand = '(unknown)';
+      unknownBrandCount += 1;
+    } else {
+      brand = canonicalBrandByKey.get(rawBrand.toLowerCase()) || rawBrand;
+    }
     brandCounts.set(brand, (brandCounts.get(brand) || 0) + 1);
     const seller = item.seller_name || '(unknown)';
     sellerCounts.set(seller, (sellerCounts.get(seller) || 0) + 1);
@@ -190,16 +297,26 @@ export function computeMarketSummary(catalogResult) {
     currency: result.currency || null,
     targetKey: result.targetKey || null,
     sourceType: result.sourceType || null,
+    query: result.query ?? null,
     nbHits: result.nbHits ?? null,
     nbPages: result.nbPages ?? null,
     pagesFetched: result.pagesFetched ?? null,
-    rawRowCount: rawCount,
-    adCount,
-    adSharePct: rawCount > 0 ? Math.round((adCount / rawCount) * 10000) / 100 : 0,
+    rawRowCount: fetchedRawRowCount,
+    adCount: fetchedAdCount,
+    organicRawCount,
+    adSharePct,
+    pagesCapped: result.pagesCapped ?? null,
+    filteredOutCount: result.filteredOutCount ?? 0,
+    titleMatchSharePct: result.titleMatchSharePct ?? null,
+    filters: result.filters ?? null,
+    priceField: 'effective_price (sale_price ?? price ?? best_price)',
+    brandNormalization: 'case-folded',
     duplicateCount,
     organicUniqueSkuCount: uniqueCount,
     brandShareTop10: brandRows.slice(0, 10),
     brandCount: brandRows.length,
+    unknownBrandCount,
+    unknownBrandSharePct: pct(unknownBrandCount),
     sellerShareTop10: sellerRows.slice(0, 10),
     sellerCount: sellerRows.length,
     priceQuantiles: computeQuantiles(prices),
@@ -267,9 +384,14 @@ export function findNewWinners(catalogResult, { minRating = 0, limit = 25 } = {}
     site: result.site || null,
     currency: result.currency || null,
     targetKey: result.targetKey || null,
+    sourceType: result.sourceType || null,
+    query: result.query ?? null,
     window: result.filters?.newArrivals || null,
     nbHits: result.nbHits ?? null,
     rawRowCount: rawItems.length,
+    pagesCapped: result.pagesCapped ?? null,
+    filteredOutCount: result.filteredOutCount ?? 0,
+    titleMatchSharePct: result.titleMatchSharePct ?? null,
     organicUniqueSkuCount: organic.length,
     candidateCount: candidates.length,
     minRating: minRatingValue,

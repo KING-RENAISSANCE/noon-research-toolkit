@@ -96,7 +96,19 @@ function styleHeader(sheet) {
   sheet.views = [{ state: 'frozen', ySplit: 1 }];
 }
 
-export async function exportDataToFile(outPath, rows, { format, sheetName = 'Products', extraSheets = [] } = {}) {
+export async function exportDataToFile(
+  outPath,
+  rows,
+  {
+    format,
+    sheetName = 'Products',
+    extraSheets = [],
+    meta = null,
+    listKey = 'items',
+    jsonEnvelope,
+    rawData = null,
+  } = {},
+) {
   if (!outPath) {
     throw new Error('exportDataToFile requires an output path');
   }
@@ -107,6 +119,15 @@ export async function exportDataToFile(outPath, rows, { format, sheetName = 'Pro
   const chosenFormat = String(format || (ext === 'csv' || ext === 'xlsx' ? ext : 'json')).toLowerCase();
 
   if (chosenFormat === 'json') {
+    const useEnvelope = jsonEnvelope === true || (meta !== null && jsonEnvelope !== false);
+    if (useEnvelope) {
+      const payload =
+        typeof listKey === 'string' && listKey.length > 0
+          ? { meta, [listKey]: dataRows }
+          : { meta, data: rawData ?? rows };
+      await fs.writeFile(resolved, JSON.stringify(payload, null, 2), 'utf8');
+      return { savedTo: resolved, format: 'json', rowCount: dataRows.length, envelope: true };
+    }
     await fs.writeFile(resolved, JSON.stringify(dataRows, null, 2), 'utf8');
     return { savedTo: resolved, format: 'json', rowCount: dataRows.length };
   }
@@ -137,7 +158,14 @@ export async function exportDataToFile(outPath, rows, { format, sheetName = 'Pro
       sheet.addRow(record);
     }
     styleHeader(sheet);
-    const extras = Array.isArray(extraSheets) ? extraSheets : [];
+    const extras = Array.isArray(extraSheets) ? [...extraSheets] : [];
+    if (isPlainObject(meta) && !extras.some((extra) => extra && extra.name === 'Meta')) {
+      extras.push({
+        name: 'Meta',
+        columns: ['field', 'value'],
+        rows: Object.entries(meta).map(([field, value]) => ({ field, value })),
+      });
+    }
     for (const extra of extras) {
       if (!extra || !extra.name) continue;
       const extraRows = normalizeRows(extra.rows || []);

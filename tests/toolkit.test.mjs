@@ -17,6 +17,9 @@ import {
   resolveSite,
   normalizeCategorySlug,
   normalizeSkuInput,
+  normalizeSearchTargetKey,
+  parseCatalogTarget,
+  parseSearchInput,
 } from '../src/core/site-registry.mjs';
 import {
   DEFAULT_ISOLATED_PORT,
@@ -31,6 +34,7 @@ import {
   SLIM_PRODUCT_COLUMNS,
   parseBsrInfo,
   normalizeCatalogHit,
+  compileTitleRegex,
   buildCatalogApiUrl,
   fetchCategory,
   fetchSearch,
@@ -39,6 +43,8 @@ import {
   fetchPdp,
 } from '../src/core/noon-api.mjs';
 import {
+  canonicalizeBrandLabel,
+  applyCanonicalBrands,
   dedupeProducts,
   computeQuantiles,
   computeMarketSummary,
@@ -1156,7 +1162,7 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.0.0');
+  assert.equal(versionEnvelope.data.version, '1.1.0');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1282,6 +1288,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
+  assert.equal(init.result.serverInfo.version, '1.1.0');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1307,6 +1314,27 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   }
   assert.ok(toolNames.length >= 15);
 
+  const toolByName = new Map(list.result.tools.map((t) => [t.name, t]));
+  const propsOf = (name) => toolByName.get(name)?.inputSchema?.properties || {};
+  const marketProps = propsOf('noon_market_summary');
+  assert.ok(marketProps.query, 'noon_market_summary must expose query');
+  assert.ok(marketProps.keyword, 'noon_market_summary must expose keyword');
+  assert.ok(!(toolByName.get('noon_market_summary').inputSchema.required || []).includes('slugOrUrl'));
+  assert.ok(propsOf('noon_new_winners').query, 'noon_new_winners must expose query');
+  assert.ok(propsOf('noon_new_winners').keyword, 'noon_new_winners must expose keyword');
+  assert.ok(propsOf('noon_search').titleInclude, 'noon_search must expose titleInclude');
+  assert.ok(propsOf('noon_search').titleExclude, 'noon_search must expose titleExclude');
+  assert.ok(propsOf('noon_category').titleInclude, 'noon_category must expose titleInclude');
+  assert.ok(propsOf('noon_category').titleExclude, 'noon_category must expose titleExclude');
+  assert.ok(propsOf('noon_snapshot_save').query, 'noon_snapshot_save must expose query');
+  assert.ok(propsOf('noon_snapshot_save').keyword, 'noon_snapshot_save must expose keyword');
+  assert.ok(propsOf('noon_snapshot_list').query, 'noon_snapshot_list must expose query');
+  assert.ok(propsOf('noon_snapshot_list').keyword, 'noon_snapshot_list must expose keyword');
+  assert.ok(propsOf('noon_snapshot_diff').query, 'noon_snapshot_diff must expose query');
+  assert.ok(propsOf('noon_snapshot_diff').keyword, 'noon_snapshot_diff must expose keyword');
+  assert.ok(propsOf('noon_snapshot_diff').sourceType, 'noon_snapshot_diff must expose sourceType');
+  assert.ok(propsOf('noon_suggest').fallback, 'noon_suggest must expose fallback');
+
   const call = byId.get(3);
   assert.ok(call && call.result, 'tools/call response missing');
   assert.ok(Array.isArray(call.result.content) && call.result.content.length === 1);
@@ -1330,7 +1358,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.0.0');
+  assert.equal(plugin.version, '1.1.0');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -1483,4 +1511,845 @@ test('regression: getManagedBrowserStatus cleans up stale dead pid in browser.js
   assert.equal(status.running, false);
   assert.equal(status.pid, null);
   await assert.rejects(() => fs.access(path.join(dir, 'browser.json')));
+});
+
+// ---------------------------------------------------------------------------
+// v1.1.0 keyword research capabilities
+// ---------------------------------------------------------------------------
+
+test('v1.1 site-registry: parseCatalogTarget, normalizeSearchTargetKey and parseSearchInput', () => {
+  assert.equal(normalizeSearchTargetKey('  SATA   SSD  '), 'search:sata ssd');
+  assert.equal(normalizeSearchTargetKey('search:SATA  SSD'), 'search:sata ssd');
+  assert.equal(normalizeSearchTargetKey('SEARCH:  nvme   1tb '), 'search:nvme 1tb');
+  assert.throws(
+    () => normalizeSearchTargetKey('   '),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  const cat = parseCatalogTarget({ target: 'data-storage' });
+  assert.deepEqual(cat, {
+    sourceType: 'category',
+    slug: 'electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage',
+    query: null,
+    targetKey: 'electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage',
+    inferredSite: null,
+  });
+
+  const catUrl = parseCatalogTarget({
+    target: 'https://www.noon.com/saudi-en/electronics-and-mobiles/computers-and-accessories/',
+  });
+  assert.equal(catUrl.sourceType, 'category');
+  assert.equal(catUrl.slug, 'electronics-and-mobiles/computers-and-accessories');
+  assert.equal(catUrl.targetKey, 'electronics-and-mobiles/computers-and-accessories');
+  assert.equal(catUrl.query, null);
+  assert.equal(catUrl.inferredSite, 'saudi-en');
+
+  const queryTarget = parseCatalogTarget({ query: '  SATA SSD  ' });
+  assert.deepEqual(queryTarget, {
+    sourceType: 'search',
+    query: 'SATA SSD',
+    targetKey: 'search:sata ssd',
+    slug: null,
+    inferredSite: null,
+  });
+
+  const keywordTarget = parseCatalogTarget({ target: 'data-storage', keyword: '  NVMe  ' });
+  assert.equal(keywordTarget.sourceType, 'search');
+  assert.equal(keywordTarget.query, 'NVMe');
+  assert.equal(keywordTarget.targetKey, 'search:nvme');
+  assert.equal(keywordTarget.slug, null);
+
+  const searchUrlTarget = parseCatalogTarget({
+    target: 'https://www.noon.com/saudi-en/search/?q=SATA%20SSD',
+  });
+  assert.deepEqual(searchUrlTarget, {
+    sourceType: 'search',
+    query: 'SATA SSD',
+    targetKey: 'search:sata ssd',
+    slug: null,
+    inferredSite: 'saudi-en',
+  });
+
+  const querySearchUrlTarget = parseCatalogTarget({
+    query: 'https://www.noon.com/saudi-en/search/?q=SATA%20SSD',
+  });
+  assert.deepEqual(querySearchUrlTarget, {
+    sourceType: 'search',
+    query: 'SATA SSD',
+    targetKey: 'search:sata ssd',
+    slug: null,
+    inferredSite: 'saudi-en',
+  });
+
+  assert.throws(
+    () => parseCatalogTarget({ target: 'https://www.noon.com/saudi-en/search/' }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      err.message.includes('?q=<keyword>') &&
+      err.remediation.includes('--query'),
+  );
+  assert.throws(
+    () => parseCatalogTarget({}),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      err.message === 'A category slug/URL or --query <keyword> is required.',
+  );
+  const blankQueryFallsBackToTarget = parseCatalogTarget({
+    target: 'data-storage',
+    query: '   ',
+    keyword: '  ',
+  });
+  assert.equal(blankQueryFallsBackToTarget.sourceType, 'category');
+  assert.equal(blankQueryFallsBackToTarget.slug, cat.slug);
+
+  assert.deepEqual(parseSearchInput('https://www.noon.com/saudi-en/search/?q=SATA%20SSD'), {
+    query: 'SATA SSD',
+    inferredSite: 'saudi-en',
+  });
+  assert.deepEqual(parseSearchInput('/search/?q=NVMe%201TB'), {
+    query: 'NVMe 1TB',
+    inferredSite: null,
+  });
+  assert.deepEqual(parseSearchInput('  sata ssd  '), { query: 'sata ssd', inferredSite: null });
+  assert.deepEqual(
+    parseSearchInput('https://www.noon.com/uae-en/electronics-and-mobiles/'),
+    { query: 'https://www.noon.com/uae-en/electronics-and-mobiles/', inferredSite: null },
+  );
+
+  assert.throws(
+    () => normalizeCategorySlug('/search/?q=ssd'),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      err.remediation.includes('--query') &&
+      err.remediation.includes('noon search'),
+  );
+});
+
+test('v1.1 noon-api + analytics: effective_price, brand_canonical and case-folded brand aggregation', async () => {
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('effective_price'), SLIM_PRODUCT_COLUMNS.indexOf('sale_price') + 1);
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('brand_canonical'), SLIM_PRODUCT_COLUMNS.indexOf('brand') + 1);
+
+  const saleWins = normalizeCatalogHit(
+    { sku: 'P1', brand: 'crucial', name: 'Sale wins', price: 150, sale_price: 120, best_price: 100 },
+    { site: 'uae-en' },
+  );
+  assert.equal(saleWins.effective_price, 120);
+  assert.equal(saleWins.price, 150);
+  assert.equal(saleWins.brand, 'crucial');
+  assert.equal(saleWins.brand_canonical, 'crucial');
+
+  const priceFallback = normalizeCatalogHit(
+    { sku: 'P2', brand: ' SanDisk ', name: 'Price fallback', price: 150, best_price: 100 },
+    { site: 'uae-en' },
+  );
+  assert.equal(priceFallback.effective_price, 150);
+  assert.equal(priceFallback.brand_canonical, 'SanDisk');
+
+  const bestFallback = normalizeCatalogHit(
+    { sku: 'P3', name: 'Best fallback', best_price: 90 },
+    { site: 'uae-en' },
+  );
+  assert.equal(bestFallback.effective_price, 90);
+  assert.equal(bestFallback.brand, null);
+  assert.equal(bestFallback.brand_canonical, null);
+
+  const nonePrice = normalizeCatalogHit({ sku: 'P4', name: 'No price' }, { site: 'uae-en' });
+  assert.equal(nonePrice.effective_price, null);
+
+  assert.equal(canonicalizeBrandLabel({ crucial: 2, Crucial: 1 }), 'crucial');
+  assert.equal(canonicalizeBrandLabel(['CRUCIAL', 'Crucial', 'crucial']), 'Crucial');
+  assert.equal(canonicalizeBrandLabel({ CRUCIAL: 1, crucial: 1 }), 'CRUCIAL');
+  assert.equal(canonicalizeBrandLabel({ SanDisk: 1, sandisk: 1, SANDISK: 1 }), 'SanDisk');
+  assert.equal(canonicalizeBrandLabel({}), null);
+
+  const rawBrands = [
+    { sku: 'B1', brand: 'crucial' },
+    { sku: 'B2', brand: 'Crucial' },
+    { sku: 'B3', brand: 'CRUCIAL' },
+    { sku: 'B4', brand: 'SanDisk' },
+    { sku: 'B5', brand: 'sandisk' },
+    { sku: 'B6', brand: null },
+    { sku: 'B7', brand: '   ' },
+  ];
+  applyCanonicalBrands(rawBrands);
+  assert.equal(rawBrands[0].brand, 'crucial');
+  assert.equal(rawBrands[0].brand_canonical, 'Crucial');
+  assert.equal(rawBrands[1].brand, 'Crucial');
+  assert.equal(rawBrands[1].brand_canonical, 'Crucial');
+  assert.equal(rawBrands[2].brand, 'CRUCIAL');
+  assert.equal(rawBrands[2].brand_canonical, 'Crucial');
+  assert.equal(rawBrands[3].brand_canonical, 'SanDisk');
+  assert.equal(rawBrands[4].brand_canonical, 'SanDisk');
+  assert.equal(rawBrands[5].brand_canonical, null);
+  assert.equal(rawBrands[6].brand_canonical, null);
+
+  const fetchedUrls = [];
+  const mockSession = {
+    async fetchApiJson({ url }) {
+      fetchedUrls.push(url);
+      return {
+        data: {
+          hits: [
+            { sku: 'C1', name: 'Crucial SSD 1', brand: 'crucial', price: 200, sale_price: 150 },
+            { sku: 'C2', name: 'Crucial SSD 2', brand: 'Crucial', price: 210, sale_price: 160 },
+            { sku: 'C3', name: 'CRUCIAL SSD 3', brand: 'CRUCIAL', price: 220, sale_price: 170 },
+            { sku: 'S1', name: 'SanDisk SSD 1', brand: 'SanDisk', price: 300, sale_price: 250 },
+            { sku: 'S2', name: 'sandisk SSD 2', brand: 'sandisk', price: 310, sale_price: 260 },
+            { sku: 'U1', name: 'Unknown brand SSD', price: 100, sale_price: 90 },
+          ],
+          nbHits: 6,
+          nbPages: 1,
+          hitsPerPage: 6,
+        },
+      };
+    },
+  };
+  const catalog = await fetchSearch(mockSession, { site: 'uae-en', query: 'ssd', pages: 1 });
+  assert.equal(catalog.query, 'ssd');
+  assert.equal(catalog.targetKey, 'search:ssd');
+  assert.equal(catalog.sourceType, 'search');
+  assert.equal(catalog.priceField, 'effective_price (sale_price ?? price ?? best_price)');
+  assert.equal(catalog.items.length, 6);
+  assert.equal(catalog.items.find((i) => i.sku === 'C1').effective_price, 150);
+  assert.equal(catalog.items.find((i) => i.sku === 'C1').brand, 'crucial');
+  assert.equal(catalog.items.find((i) => i.sku === 'C1').brand_canonical, 'Crucial');
+  assert.equal(catalog.items.find((i) => i.sku === 'C2').brand_canonical, 'Crucial');
+  assert.equal(catalog.items.find((i) => i.sku === 'C3').brand_canonical, 'Crucial');
+  assert.equal(catalog.items.find((i) => i.sku === 'S1').brand_canonical, 'SanDisk');
+  assert.equal(catalog.items.find((i) => i.sku === 'S2').brand_canonical, 'SanDisk');
+  assert.equal(catalog.items.find((i) => i.sku === 'U1').brand_canonical, null);
+  assert.equal(catalog.filters.titleInclude, null);
+  assert.equal(catalog.filters.titleExclude, null);
+  assert.equal(catalog.filteredOutCount, 0);
+  assert.equal(catalog.titleMatchSharePct, null);
+  assert.equal(catalog.pagesCapped, false);
+
+  const searchUrlCatalog = await fetchSearch(mockSession, {
+    query: 'https://www.noon.com/saudi-en/search/?q=SSD',
+    pages: 1,
+  });
+  assert.equal(searchUrlCatalog.site, 'saudi-en');
+  assert.equal(searchUrlCatalog.currency, 'SAR');
+  assert.equal(searchUrlCatalog.query, 'SSD');
+  assert.equal(searchUrlCatalog.targetKey, 'search:ssd');
+  assert.equal(searchUrlCatalog.sourceType, 'search');
+  assert.ok(fetchedUrls[fetchedUrls.length - 1].includes('q=SSD'));
+  assert.ok(!fetchedUrls[fetchedUrls.length - 1].includes('https%3A%2F%2F'));
+
+  const summary = computeMarketSummary(catalog);
+  assert.equal(summary.brandNormalization, 'case-folded');
+  assert.equal(summary.priceField, 'effective_price (sale_price ?? price ?? best_price)');
+  assert.equal(summary.query, 'ssd');
+  assert.equal(summary.targetKey, 'search:ssd');
+  assert.equal(summary.sourceType, 'search');
+  assert.equal(summary.organicUniqueSkuCount, 6);
+  const brandByName = new Map(summary.brandShareTop10.map((row) => [row.brand, row]));
+  assert.equal(brandByName.get('Crucial').count, 3);
+  assert.equal(brandByName.get('Crucial').sharePct, 50);
+  assert.equal(brandByName.get('SanDisk').count, 2);
+  assert.equal(brandByName.get('SanDisk').sharePct, 33.33);
+  assert.equal(brandByName.get('(unknown)').count, 1);
+  assert.equal(brandByName.get('(unknown)').sharePct, 16.67);
+  assert.equal(summary.brandCount, 3);
+  assert.equal(summary.unknownBrandCount, 1);
+  assert.equal(summary.unknownBrandSharePct, 16.67);
+  assert.equal(summary.priceQuantiles.min, 90);
+  assert.equal(summary.priceQuantiles.median, 165);
+  assert.equal(summary.priceQuantiles.max, 260);
+});
+
+test('v1.1 title regex filtering: fetchSearch + computeMarketSummary + findNewWinners keep fetch-level ad metadata', async () => {
+  let calls = 0;
+  const mockSession = {
+    async fetchApiJson() {
+      calls += 1;
+      return {
+        data: {
+          hits: [
+            { sku: 'A', name: 'Samsung 990 PRO NVMe SSD', brand: 'Samsung', price: 300, sale_price: 250, is_ad: false },
+            { sku: 'B', name: 'Portable SSD Enclosure', brand: 'Crucial', price: 100, sale_price: 90, is_ad: false },
+            { sku: 'C', name: 'Samsung T7 Portable SSD', brand: 'Samsung', price: 500, sale_price: 450, is_ad: true },
+            { sku: 'D', name: 'Kingston NV3 SSD', brand: 'kingston', price: 200, is_ad: false },
+          ],
+          nbHits: 5,
+          nbPages: 1,
+          hitsPerPage: 5,
+        },
+      };
+    },
+  };
+
+  const filtered = await fetchSearch(mockSession, {
+    site: 'uae-en',
+    query: ' SATA SSD ',
+    pages: 1,
+    titleInclude: 'samsung',
+    titleExclude: 'portable',
+  });
+  assert.equal(filtered.query, 'SATA SSD');
+  assert.equal(filtered.targetKey, 'search:sata ssd');
+  assert.equal(filtered.items.length, 1);
+  assert.equal(filtered.items[0].sku, 'A');
+  assert.equal(filtered.rawRowCount, 4);
+  assert.equal(filtered.adCount, 1);
+  assert.equal(filtered.organicRawCount, 3);
+  assert.equal(filtered.adSharePct, 25);
+  assert.equal(filtered.filteredOutCount, 3);
+  assert.equal(filtered.titleMatchSharePct, 25);
+  assert.equal(filtered.filters.titleInclude, 'samsung');
+  assert.equal(filtered.filters.titleExclude, 'portable');
+  assert.equal(filtered.uniqueSkuCount, 1);
+  assert.equal(filtered.pagesCapped, false);
+  assert.equal(filtered.priceField, 'effective_price (sale_price ?? price ?? best_price)');
+
+  const summary = computeMarketSummary(filtered);
+  assert.equal(summary.rawRowCount, 4);
+  assert.equal(summary.adCount, 1);
+  assert.equal(summary.organicRawCount, 3);
+  assert.equal(summary.adSharePct, 25);
+  assert.equal(summary.filteredOutCount, 3);
+  assert.equal(summary.titleMatchSharePct, 25);
+  assert.deepEqual(summary.filters, filtered.filters);
+  assert.equal(summary.query, 'SATA SSD');
+  assert.equal(summary.sourceType, 'search');
+  assert.equal(summary.targetKey, 'search:sata ssd');
+  assert.equal(summary.organicUniqueSkuCount, 1);
+  assert.equal(summary.brandShareTop10[0].brand, 'Samsung');
+  assert.equal(summary.brandShareTop10[0].sharePct, 100);
+  assert.equal(summary.priceQuantiles.median, 250);
+  assert.equal(summary.priceField, 'effective_price (sale_price ?? price ?? best_price)');
+  assert.equal(summary.brandNormalization, 'case-folded');
+
+  const winners = findNewWinners(filtered, { limit: 5 });
+  assert.equal(winners.sourceType, 'search');
+  assert.equal(winners.query, 'SATA SSD');
+  assert.equal(winners.filteredOutCount, 3);
+  assert.equal(winners.pagesCapped, false);
+  assert.equal(winners.titleMatchSharePct, 25);
+  assert.deepEqual(winners.winners.map((w) => w.sku), ['A']);
+
+  const excludeOnly = await fetchSearch(mockSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 1,
+    titleExclude: 'portable',
+  });
+  assert.deepEqual(excludeOnly.items.map((i) => i.sku), ['A', 'D']);
+  assert.equal(excludeOnly.filteredOutCount, 2);
+  assert.equal(excludeOnly.titleMatchSharePct, 50);
+  assert.equal(excludeOnly.rawRowCount, 4);
+  assert.equal(excludeOnly.adCount, 1);
+  assert.equal(excludeOnly.filters.titleInclude, null);
+  assert.equal(excludeOnly.filters.titleExclude, 'portable');
+
+  const callsBeforeInvalid = calls;
+  await assert.rejects(
+    () => fetchSearch(mockSession, { site: 'uae-en', query: 'ssd', titleInclude: '[' }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      err.message.includes('--title-include'),
+  );
+  assert.equal(calls, callsBeforeInvalid, 'invalid regex must fail before any network fetch');
+  assert.throws(
+    () => compileTitleRegex('(', '--title-exclude'),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      err.message.includes('--title-exclude'),
+  );
+  assert.equal(compileTitleRegex('ssd|nvme', '--title-include').test('NVMe SSD'), true);
+});
+
+test('v1.1 pagination cap and organicRawCount detection', async () => {
+  let payload;
+  const mockSession = {
+    async fetchApiJson() {
+      return { data: payload };
+    },
+  };
+
+  payload = {
+    hits: [
+      { sku: 'O1', name: 'Organic SSD', price: 100, sale_price: 90, is_ad: false },
+      { sku: 'A1', name: 'Ad SSD', price: 100, sale_price: 90, is_ad: true },
+    ],
+    nbHits: 1000,
+    nbPages: 10,
+    hitsPerPage: 20,
+  };
+  const cappedByHitsPerPage = await fetchSearch(mockSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 1,
+  });
+  assert.equal(cappedByHitsPerPage.rawRowCount, 2);
+  assert.equal(cappedByHitsPerPage.adCount, 1);
+  assert.equal(cappedByHitsPerPage.organicRawCount, 1);
+  assert.equal(cappedByHitsPerPage.adSharePct, 50);
+  assert.equal(cappedByHitsPerPage.pagesCapped, true);
+
+  payload = {
+    hits: [
+      { sku: 'O2', name: 'Organic SSD 2', price: 100, is_ad: false },
+      { sku: 'O3', name: 'Organic SSD 3', price: 100, is_ad: false },
+      { sku: 'A2', name: 'Ad SSD 2', price: 100, is_ad: true },
+    ],
+    nbHits: 31,
+    nbPages: 10,
+  };
+  const cappedByFirstPageCount = await fetchSearch(mockSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 1,
+  });
+  assert.equal(cappedByFirstPageCount.organicRawCount, 2);
+  assert.equal(cappedByFirstPageCount.pagesCapped, true);
+
+  payload = {
+    hits: [{ sku: 'O4', name: 'Organic SSD 4', price: 100, is_ad: false }],
+    nbHits: 200,
+    nbPages: 10,
+    hitsPerPage: 20,
+  };
+  const notCapped = await fetchSearch(mockSession, { site: 'uae-en', query: 'ssd', pages: 1 });
+  assert.equal(notCapped.pagesCapped, false);
+  assert.equal(notCapped.organicRawCount, 1);
+});
+
+test('v1.1 suggest: long-phrase hint, bounded fallback and --no-fallback', async () => {
+  const makeSession = (handler) => {
+    const calls = [];
+    return {
+      calls,
+      async fetchApiJson({ url }) {
+        const term = new URL(url).searchParams.get('q');
+        calls.push(term);
+        return { data: { suggestions: handler(term) } };
+      },
+    };
+  };
+
+  const firstHitSession = makeSession((term) => {
+    if (term === 'SATA Solid') return ['sata solid state drive', 'sata solid 1tb'];
+    return [];
+  });
+  const firstHit = await fetchSuggestions(firstHitSession, {
+    site: 'uae-en',
+    query: 'SATA Solid State Drive',
+  });
+  assert.deepEqual(firstHitSession.calls, ['SATA Solid State Drive', 'SATA Solid']);
+  assert.equal(firstHit.site, 'uae-en');
+  assert.equal(firstHit.currency, 'AED');
+  assert.equal(firstHit.query, 'SATA Solid State Drive');
+  assert.equal(firstHit.count, 0);
+  assert.deepEqual(firstHit.suggestions, []);
+  assert.ok(firstHit.hint.includes('short prefixes/roots'));
+  assert.equal(firstHit.fallbackQuery, 'SATA Solid');
+  assert.equal(firstHit.fallbackCount, 2);
+  assert.deepEqual(firstHit.fallbackSuggestions, ['sata solid state drive', 'sata solid 1tb']);
+
+  const allEmptySession = makeSession(() => []);
+  const allEmpty = await fetchSuggestions(allEmptySession, {
+    site: 'uae-en',
+    query: 'SATA Solid State Drive',
+  });
+  assert.deepEqual(allEmptySession.calls, ['SATA Solid State Drive', 'SATA Solid', 'SATA']);
+  assert.equal(allEmpty.fallbackQuery, null);
+  assert.equal(allEmpty.fallbackCount, 0);
+  assert.deepEqual(allEmpty.fallbackSuggestions, []);
+  assert.ok(allEmpty.hint);
+
+  const noFallbackSession = makeSession(() => []);
+  const noFallback = await fetchSuggestions(noFallbackSession, {
+    site: 'uae-en',
+    query: 'SATA Solid State Drive',
+    fallback: false,
+  });
+  assert.deepEqual(noFallbackSession.calls, ['SATA Solid State Drive']);
+  assert.deepEqual(noFallback.suggestions, []);
+  assert.ok(noFallback.hint);
+  assert.equal(noFallback.fallbackQuery, null);
+  assert.equal(noFallback.fallbackCount, 0);
+
+  const twoTokenSession = makeSession((term) => (term === 'Solid' ? ['solid state drive'] : []));
+  const twoToken = await fetchSuggestions(twoTokenSession, { site: 'uae-en', query: 'Solid Drive' });
+  assert.deepEqual(twoTokenSession.calls, ['Solid Drive', 'Solid']);
+  assert.equal(twoToken.fallbackQuery, 'Solid');
+  assert.deepEqual(twoToken.fallbackSuggestions, ['solid state drive']);
+
+  let wafCalls = 0;
+  const wafSession = {
+    async fetchApiJson() {
+      wafCalls += 1;
+      if (wafCalls === 1) return { data: { suggestions: [] } };
+      throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked');
+    },
+  };
+  await assert.rejects(
+    () => fetchSuggestions(wafSession, { site: 'uae-en', query: 'SATA Solid State Drive' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(wafCalls, 2, 'WAF during fallback must propagate immediately without retries');
+});
+
+test('v1.1 exporters: JSON envelope, bare-array compatibility and XLSX Meta sheet', async () => {
+  const dir = await makeTempDir('export-v11-');
+  try {
+    const rows = [
+      { sku: 'X1', name: 'SSD', price: 100, effective_price: 90 },
+      { sku: 'X2', name: 'NVMe', price: 200, effective_price: 180 },
+    ];
+    const meta = {
+      command: 'search',
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'search',
+      targetKey: 'search:ssd',
+      query: 'ssd',
+      rawRowCount: 4,
+      adCount: 1,
+      organicRawCount: 3,
+      adSharePct: 25,
+      pagesCapped: true,
+      filteredOutCount: 1,
+      filters: { titleInclude: 'ssd', titleExclude: null },
+    };
+
+    const itemsPath = path.join(dir, 'items.json');
+    const itemsRes = await exportDataToFile(itemsPath, rows, {
+      format: 'json',
+      meta,
+      listKey: 'items',
+      jsonEnvelope: true,
+    });
+    assert.equal(itemsRes.envelope, true);
+    assert.equal(itemsRes.rowCount, 2);
+    const itemsPayload = JSON.parse(await fs.readFile(itemsPath, 'utf8'));
+    assert.deepEqual(itemsPayload.meta, meta);
+    assert.equal(itemsPayload.items.length, 2);
+    assert.equal(itemsPayload.items[0].sku, 'X1');
+
+    const defaultEnvelopePath = path.join(dir, 'default-envelope.json');
+    await exportDataToFile(defaultEnvelopePath, rows, { format: 'json', meta });
+    const defaultEnvelope = JSON.parse(await fs.readFile(defaultEnvelopePath, 'utf8'));
+    assert.equal(defaultEnvelope.meta.command, 'search');
+    assert.equal(defaultEnvelope.items.length, 2);
+
+    const objectResult = { query: 'ssd', brandShareTop10: [{ brand: 'Samsung', count: 1 }] };
+    const dataPath = path.join(dir, 'data.json');
+    const dataRes = await exportDataToFile(dataPath, [objectResult], {
+      format: 'json',
+      meta,
+      listKey: null,
+      jsonEnvelope: true,
+      rawData: objectResult,
+    });
+    assert.equal(dataRes.envelope, true);
+    assert.equal(dataRes.rowCount, 1);
+    const dataPayload = JSON.parse(await fs.readFile(dataPath, 'utf8'));
+    assert.deepEqual(dataPayload.meta, meta);
+    assert.deepEqual(dataPayload.data, objectResult);
+    assert.equal(dataPayload.items, undefined);
+
+    const legacyPath = path.join(dir, 'legacy.json');
+    const legacyRes = await exportDataToFile(legacyPath, rows, {
+      format: 'json',
+      meta,
+      listKey: 'items',
+      jsonEnvelope: false,
+    });
+    assert.equal(legacyRes.envelope, undefined);
+    const legacyPayload = JSON.parse(await fs.readFile(legacyPath, 'utf8'));
+    assert.ok(Array.isArray(legacyPayload));
+    assert.equal(legacyPayload.length, 2);
+
+    const barePath = path.join(dir, 'bare.json');
+    await exportDataToFile(barePath, rows, { format: 'json' });
+    const barePayload = JSON.parse(await fs.readFile(barePath, 'utf8'));
+    assert.ok(Array.isArray(barePayload));
+    assert.equal(barePayload.length, 2);
+
+    const xlsxPath = path.join(dir, 'with-meta.xlsx');
+    await exportDataToFile(xlsxPath, rows, { format: 'xlsx', sheetName: 'Products', meta });
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(xlsxPath);
+    assert.deepEqual(wb.worksheets.map((w) => w.name), ['Products', 'Meta']);
+    const metaSheet = wb.getWorksheet('Meta');
+    assert.deepEqual(metaSheet.getRow(1).values.slice(1), ['field', 'value']);
+    assert.equal(metaSheet.rowCount, Object.keys(meta).length + 1);
+    const metaRows = new Map();
+    for (let i = 2; i <= metaSheet.rowCount; i += 1) {
+      metaRows.set(metaSheet.getRow(i).getCell(1).value, metaSheet.getRow(i).getCell(2).value);
+    }
+    assert.equal(metaRows.get('command'), 'search');
+    assert.equal(metaRows.get('pagesCapped'), true);
+    assert.equal(metaRows.get('filters'), JSON.stringify(meta.filters));
+
+    const noDupXlsxPath = path.join(dir, 'no-dup-meta.xlsx');
+    await exportDataToFile(noDupXlsxPath, rows, {
+      format: 'xlsx',
+      sheetName: 'Products',
+      meta,
+      extraSheets: [
+        { name: 'Meta', columns: ['field', 'value'], rows: [{ field: 'custom', value: 'yes' }] },
+      ],
+    });
+    const wbNoDup = new ExcelJS.Workbook();
+    await wbNoDup.xlsx.readFile(noDupXlsxPath);
+    assert.deepEqual(wbNoDup.worksheets.map((w) => w.name), ['Products', 'Meta']);
+    const customMetaSheet = wbNoDup.getWorksheet('Meta');
+    assert.equal(customMetaSheet.getRow(2).getCell(1).value, 'custom');
+    assert.equal(customMetaSheet.getRow(2).getCell(2).value, 'yes');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.1 SnapshotStore: keyword snapshots are isolated from category snapshots', async () => {
+  const dir = await makeTempDir('sqlite-keyword-');
+  const dbPath = path.join(dir, 'snapshots.sqlite');
+  const store = new SnapshotStore(dbPath);
+  try {
+    const t1 = '2026-12-01T00:00:00Z';
+    const tCat = '2026-12-02T00:00:00Z';
+    const t2 = '2026-12-03T00:00:00Z';
+    const search1 = store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'search',
+      targetKey: 'search:sata ssd',
+      fulfillmentFilter: 'all',
+      params: { query: 'SATA SSD', pages: 1 },
+      nbHits: 50,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [
+        makeSlim({
+          captured_at_utc: t1, sku: 'K1', name: 'Keyword SSD 1', brand: 'Crucial',
+          price: 100, sale_price: 90, seller_name: 'SellerK1',
+        }),
+      ],
+      capturedAtUtc: t1,
+    });
+    const category1 = store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'data-storage',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 60,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [
+        makeSlim({
+          captured_at_utc: tCat, sku: 'C1', name: 'Category SSD 1', brand: 'Samsung',
+          price: 50, sale_price: 45, seller_name: 'SellerC1',
+        }),
+      ],
+      capturedAtUtc: tCat,
+    });
+    const search2 = store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'search',
+      targetKey: 'search:sata ssd',
+      fulfillmentFilter: 'all',
+      params: { query: 'SATA SSD', pages: 1 },
+      nbHits: 55,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [
+        makeSlim({
+          captured_at_utc: t2, sku: 'K1', name: 'Keyword SSD 1', brand: 'Crucial',
+          price: 100, sale_price: 80, seller_name: 'SellerK1',
+        }),
+        makeSlim({
+          captured_at_utc: t2, sku: 'K2', name: 'Keyword SSD 2', brand: 'SanDisk',
+          price: 200, sale_price: 180, seller_name: 'SellerK2',
+        }),
+      ],
+      capturedAtUtc: t2,
+    });
+    assert.equal(search1.runId, 1);
+    assert.equal(category1.runId, 2);
+    assert.equal(search2.runId, 3);
+
+    const allRuns = store.listSnapshots({ site: 'uae-en' });
+    assert.equal(allRuns.length, 3);
+    const searchRuns = store.listSnapshots({
+      site: 'uae-en',
+      targetKey: 'search:sata ssd',
+      sourceType: 'search',
+    });
+    assert.deepEqual(searchRuns.map((r) => r.runId), [3, 1]);
+    assert.ok(searchRuns.every((r) => r.sourceType === 'search' && r.targetKey === 'search:sata ssd'));
+    const categoryRuns = store.listSnapshots({ site: 'uae-en', sourceType: 'category' });
+    assert.deepEqual(categoryRuns.map((r) => r.runId), [2]);
+
+    const diff = store.diffSnapshots({
+      site: 'uae-en',
+      targetKey: 'search:sata ssd',
+      sourceType: 'search',
+    });
+    assert.equal(diff.fromRunId, 1);
+    assert.equal(diff.toRunId, 3);
+    assert.equal(diff.sourceType, 'search');
+    assert.equal(diff.targetKey, 'search:sata ssd');
+    assert.deepEqual(diff.newSkus.map((r) => r.sku), ['K2']);
+    assert.deepEqual(diff.droppedSkus, []);
+    const priceK1 = diff.priceChanges.find((r) => r.sku === 'K1');
+    assert.equal(priceK1.fromPrice, 90);
+    assert.equal(priceK1.toPrice, 80);
+    assert.equal(priceK1.delta, -10);
+    assert.ok(!diff.newSkus.some((r) => r.sku === 'C1'));
+
+    // Explicit toRunId resolves the previous run with the same source_type + target key.
+    const explicitSearchDiff = store.diffSnapshots({ toRunId: 3 });
+    assert.equal(explicitSearchDiff.fromRunId, 1);
+    assert.equal(explicitSearchDiff.toRunId, 3);
+    assert.equal(explicitSearchDiff.sourceType, 'search');
+    // Category run 2 has only itself in its source_type-scoped history: no earlier category run.
+    // (The lookup must not cross over to the keyword runs.)
+    assert.throws(
+      () => store.diffSnapshots({ toRunId: 2 }),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.SNAPSHOT_NOT_FOUND,
+    );
+  } finally {
+    store.close();
+  }
+});
+
+test('v1.1 CLI subprocess: --help flags, snapshot list --query and JSON export envelopes', async () => {
+  const help = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon.mjs'), '--help']);
+  assert.equal(help.code, 0, help.stderr);
+  const helpEnvelope = JSON.parse(help.stdout);
+  assert.equal(helpEnvelope.ok, true);
+  for (const flag of [
+    '--query <keyword>',
+    '--title-include',
+    '--title-exclude',
+    '--no-fallback',
+    '--json-array',
+    '--source-type',
+    '--keyword <keyword>',
+  ]) {
+    assert.ok(helpEnvelope.data.usage.includes(flag), `help usage missing ${flag}`);
+  }
+
+  const dir = await makeTempDir('cli-v11-');
+  const dbPath = path.join(dir, 'cli-v11.sqlite');
+  const store = new SnapshotStore(dbPath);
+  try {
+    store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'search',
+      targetKey: 'search:sata ssd',
+      fulfillmentFilter: 'all',
+      params: { query: 'SATA SSD', pages: 1 },
+      nbHits: 20,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'KS1', name: 'Keyword SSD', price: 100, sale_price: 90 })],
+      capturedAtUtc: '2026-12-10T00:00:00Z',
+    });
+    store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'data-storage',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 40,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'CS1', name: 'Category SSD', price: 120, sale_price: 110 })],
+      capturedAtUtc: '2026-12-11T00:00:00Z',
+    });
+  } finally {
+    store.close();
+  }
+
+  const list = await runProcessWithFiles([
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+    'snapshot',
+    'list',
+    '--db',
+    dbPath,
+    '--site',
+    'uae-en',
+    '--query',
+    'SATA SSD',
+  ]);
+  assert.equal(list.code, 0, list.stderr);
+  const listEnvelope = JSON.parse(list.stdout);
+  assert.equal(listEnvelope.ok, true);
+  assert.equal(listEnvelope.meta.command, 'snapshot list');
+  assert.equal(listEnvelope.data.snapshots.length, 1);
+  assert.equal(listEnvelope.data.snapshots[0].runId, 1);
+  assert.equal(listEnvelope.data.snapshots[0].sourceType, 'search');
+  assert.equal(listEnvelope.data.snapshots[0].targetKey, 'search:sata ssd');
+
+  const keywordAliasList = await runProcessWithFiles([
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+    'snapshot',
+    'list',
+    '--db',
+    dbPath,
+    '--site',
+    'uae-en',
+    '--keyword',
+    'sata  ssd',
+  ]);
+  assert.equal(keywordAliasList.code, 0, keywordAliasList.stderr);
+  const keywordAliasEnvelope = JSON.parse(keywordAliasList.stdout);
+  assert.equal(keywordAliasEnvelope.data.snapshots.length, 1);
+  assert.equal(keywordAliasEnvelope.data.snapshots[0].targetKey, 'search:sata ssd');
+
+  const envelopeOut = path.join(dir, 'snapshots.json');
+  const exportRun = await runProcessWithFiles([
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+    'snapshot',
+    'list',
+    '--db',
+    dbPath,
+    '--site',
+    'uae-en',
+    '--query',
+    'SATA SSD',
+    '--out',
+    envelopeOut,
+  ]);
+  assert.equal(exportRun.code, 0, exportRun.stderr);
+  const exportedEnvelope = JSON.parse(await fs.readFile(envelopeOut, 'utf8'));
+  assert.equal(exportedEnvelope.meta.command, 'snapshot list');
+  assert.equal(exportedEnvelope.meta.savedTo, path.resolve(envelopeOut));
+  assert.ok(Array.isArray(exportedEnvelope.snapshots));
+  assert.equal(exportedEnvelope.snapshots.length, 1);
+
+  const legacyOut = path.join(dir, 'snapshots-array.json');
+  const legacyRun = await runProcessWithFiles([
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+    'snapshot',
+    'list',
+    '--db',
+    dbPath,
+    '--site',
+    'uae-en',
+    '--query',
+    'SATA SSD',
+    '--json-array',
+    '--out',
+    legacyOut,
+  ]);
+  assert.equal(legacyRun.code, 0, legacyRun.stderr);
+  const legacyExported = JSON.parse(await fs.readFile(legacyOut, 'utf8'));
+  assert.ok(Array.isArray(legacyExported));
+  assert.equal(legacyExported.length, 1);
+  assert.equal(legacyExported[0].targetKey, 'search:sata ssd');
 });

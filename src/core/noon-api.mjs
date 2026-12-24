@@ -2,9 +2,16 @@
 // catalog/search, suggestions, desktop-navigation, PDP JSON-LD + carousels, reviews + AI summary.
 // Pure JSON processing: never console.log.
 
-import { SITES, resolveSite, normalizeCategorySlug, normalizeSkuInput } from './site-registry.mjs';
+import {
+  SITES,
+  resolveSite,
+  normalizeCategorySlug,
+  normalizeSkuInput,
+  normalizeSearchTargetKey,
+  parseSearchInput,
+} from './site-registry.mjs';
 import { ERROR_CODES, NoonToolError } from './errors.mjs';
-import { dedupeProducts } from './analytics.mjs';
+import { dedupeProducts, applyCanonicalBrands } from './analytics.mjs';
 
 export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'captured_at_utc',
@@ -17,10 +24,12 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'sku_config',
   'offer_code',
   'brand',
+  'brand_canonical',
   'brand_code',
   'name',
   'price',
   'sale_price',
+  'effective_price',
   'best_price',
   'discount_pct',
   'currency',
@@ -292,10 +301,12 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     sku_config: source.sku_config ?? null,
     offer_code: source.offer_code ?? source.offerCode ?? null,
     brand: source.brand ?? null,
+    brand_canonical: source.brand ? String(source.brand).trim() : null,
     brand_code: source.brand_code ?? source.brandCode ?? null,
     name: source.name || source.product_title || source.title || null,
     price,
     sale_price: salePrice,
+    effective_price: salePrice ?? price ?? bestPrice,
     best_price: bestPrice,
     discount_pct: discountPct,
     currency: source.currency || siteConfig.currency,
@@ -567,18 +578,33 @@ export async function fetchCategories(session, { site, query } = {}) {
   };
 }
 
+export function compileTitleRegex(pattern, flagName = 'title regex') {
+  try {
+    return new RegExp(String(pattern), 'i');
+  } catch (err) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid ${flagName} regular expression "${pattern}": ${err.message}`,
+      'Pass a valid JavaScript regular expression, e.g. --title-include "ssd|nvme".',
+    );
+  }
+}
+
 async function collectCatalog(session, options, isSearch) {
-  const { slugOrUrl, query } = options;
   let siteConfig;
   let targetKey;
+  let rawQuery = null;
   if (isSearch) {
-    siteConfig = options.site ? resolveSite(options.site) : resolveSite();
-    targetKey = String(query ?? '').trim();
-    if (!targetKey) {
+    const parsedSearch = parseSearchInput(options.query ?? options.slugOrSearch ?? options.queryText);
+    rawQuery = parsedSearch.query;
+    if (!rawQuery) {
       throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Search query is required.');
     }
+    const siteKey = options.site || parsedSearch.inferredSite || undefined;
+    siteConfig = resolveSite(siteKey);
+    targetKey = normalizeSearchTargetKey(rawQuery);
   } else {
-    const normalized = normalizeCategorySlug(slugOrUrl);
+    const normalized = normalizeCategorySlug(options.slugOrUrl);
     const siteKey = options.site || normalized.inferredSite || undefined;
     siteConfig = resolveSite(siteKey);
     targetKey = normalized.slug;
@@ -590,12 +616,24 @@ async function collectCatalog(session, options, isSearch) {
       `Invalid --pages value ${options.pages}. Must be an integer between 1 and 10.`,
     );
   }
+  const hasTitleInclude =
+    options.titleInclude !== undefined && options.titleInclude !== null && options.titleInclude !== '';
+  const hasTitleExclude =
+    options.titleExclude !== undefined && options.titleExclude !== null && options.titleExclude !== '';
+  const titleIncludeRe = hasTitleInclude
+    ? compileTitleRegex(options.titleInclude, '--title-include')
+    : null;
+  const titleExcludeRe = hasTitleExclude
+    ? compileTitleRegex(options.titleExclude, '--title-exclude')
+    : null;
   const capturedAtUtc = new Date().toISOString();
   const rawItems = [];
   let facets = [];
   let breadcrumbs = [];
   let nbHits = null;
   let nbPages = null;
+  let hitsPerPage = null;
+  let firstPageHitCount = 0;
   let pagesFetched = 0;
   let lastPayload = null;
 
@@ -603,7 +641,7 @@ async function collectCatalog(session, options, isSearch) {
     if (nbPages !== null && page > nbPages) break;
     const url = buildCatalogApiUrl({
       site: siteConfig.site,
-      slugOrSearch: isSearch ? targetKey : targetKey,
+      slugOrSearch: isSearch ? rawQuery : targetKey,
       isSearch,
       page,
       fulfillment: options.fulfillment ?? 'all',
@@ -612,7 +650,7 @@ async function collectCatalog(session, options, isSearch) {
       priceDrop: options.priceDrop,
       brand: options.brand,
       partner: options.partner,
-      query: targetKey,
+      query: isSearch ? rawQuery : undefined,
     });
     const response = await session.fetchApiJson({
       site: siteConfig.site,
@@ -627,6 +665,8 @@ async function collectCatalog(session, options, isSearch) {
     const pagination = extractPagination(payload);
     if (pagination.nbHits !== null) nbHits = pagination.nbHits;
     if (pagination.nbPages !== null) nbPages = pagination.nbPages;
+    if (pagination.hitsPerPage !== null) hitsPerPage = pagination.hitsPerPage;
+    if (page === 1) firstPageHitCount = hits.length;
     if (Array.isArray(payload.facets) && payload.facets.length) facets = payload.facets;
     if (Array.isArray(payload.breadcrumbs) && payload.breadcrumbs.length) breadcrumbs = payload.breadcrumbs;
     hits.forEach((hit, index) => {
@@ -642,8 +682,17 @@ async function collectCatalog(session, options, isSearch) {
     });
   }
 
+  applyCanonicalBrands(rawItems);
+
   const rawRowCount = rawItems.length;
   const adCount = rawItems.filter((item) => item.is_sponsored).length;
+  const organicRawCount = rawRowCount - adCount;
+  const adSharePct = rawRowCount > 0 ? Math.round((adCount / rawRowCount) * 10000) / 100 : 0;
+  const effectivePerPage = hitsPerPage || firstPageHitCount || 50;
+  const pagesCapped = Boolean(
+    nbPages !== null && nbHits !== null && nbPages > 0 && nbHits > nbPages * effectivePerPage,
+  );
+
   const shouldDedupe = Boolean(options.dedupe);
   const shouldExcludeAds = Boolean(options.excludeAds);
   let items = rawItems;
@@ -653,6 +702,20 @@ async function collectCatalog(session, options, isSearch) {
     items = result.items;
     duplicateCount = result.duplicateCount;
   }
+  const preFilterCount = items.length;
+  if (titleIncludeRe || titleExcludeRe) {
+    items = items.filter((item) => {
+      const title = item.name || '';
+      if (titleIncludeRe && !titleIncludeRe.test(title)) return false;
+      if (titleExcludeRe && titleExcludeRe.test(title)) return false;
+      return true;
+    });
+  }
+  const filteredOutCount = preFilterCount - items.length;
+  const titleMatchSharePct =
+    (titleIncludeRe || titleExcludeRe) && preFilterCount > 0
+      ? Math.round((items.length / preFilterCount) * 10000) / 100
+      : null;
   const uniqueSkuCount = new Set(items.map((item) => item.sku || item.offer_code).filter(Boolean)).size;
 
   return {
@@ -660,6 +723,7 @@ async function collectCatalog(session, options, isSearch) {
     currency: siteConfig.currency,
     sourceType: isSearch ? 'search' : 'category',
     targetKey,
+    query: isSearch ? rawQuery : null,
     capturedAtUtc,
     items,
     facets,
@@ -670,6 +734,12 @@ async function collectCatalog(session, options, isSearch) {
     rawRowCount,
     uniqueSkuCount,
     adCount,
+    organicRawCount,
+    adSharePct,
+    pagesCapped,
+    filteredOutCount,
+    titleMatchSharePct,
+    priceField: 'effective_price (sale_price ?? price ?? best_price)',
     duplicateCount,
     excludeAds: shouldExcludeAds,
     dedupe: shouldDedupe,
@@ -680,6 +750,8 @@ async function collectCatalog(session, options, isSearch) {
       priceDrop: options.priceDrop || null,
       brand: options.brand || null,
       partner: options.partner || null,
+      titleInclude: options.titleInclude || null,
+      titleExclude: options.titleExclude || null,
     },
   };
 }
@@ -725,26 +797,62 @@ function normalizeSuggestions(payload) {
     .map((value) => value.trim());
 }
 
-export async function fetchSuggestions(session, { site, query } = {}) {
+export async function fetchSuggestions(session, { site, query, fallback = true } = {}) {
   const siteConfig = resolveSite(site);
   const q = String(query ?? '').trim();
   if (!q) {
     throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Suggestion query is required.');
   }
-  const url = `${CATALOG_BASE}/suggestions?q=${encodeURIComponent(q)}`;
-  const response = await session.fetchApiJson({
-    site: siteConfig.site,
-    url,
-    method: 'GET',
-    headers: { 'x-locale': siteConfig.locale, 'x-mp-country': siteConfig.country },
-  });
-  const suggestions = normalizeSuggestions(response.data);
+  const fetchSuggestionsFor = async (term) => {
+    const url = `${CATALOG_BASE}/suggestions?q=${encodeURIComponent(term)}`;
+    const response = await session.fetchApiJson({
+      site: siteConfig.site,
+      url,
+      method: 'GET',
+      headers: { 'x-locale': siteConfig.locale, 'x-mp-country': siteConfig.country },
+    });
+    return normalizeSuggestions(response.data);
+  };
+  const suggestions = await fetchSuggestionsFor(q);
+  let hint = null;
+  let fallbackQuery = null;
+  let fallbackSuggestions = [];
+  const tokens = q.split(/\s+/).filter(Boolean);
+  if (suggestions.length === 0 && tokens.length >= 2) {
+    hint =
+      'Noon search suggestions match short prefixes/roots; multi-word phrases often return 0 items. Try 1-2 short core words (e.g. "sata ssd" or "ssd").';
+    if (fallback !== false) {
+      const rawCandidates =
+        tokens.length >= 3 ? [tokens.slice(0, 2).join(' '), tokens[0]] : [tokens[0]];
+      const seen = new Set([q.toLowerCase()]);
+      const candidates = [];
+      for (const candidate of rawCandidates) {
+        const trimmed = candidate.trim();
+        const key = trimmed.toLowerCase();
+        if (!trimmed || seen.has(key)) continue;
+        seen.add(key);
+        candidates.push(trimmed);
+      }
+      for (const candidate of candidates.slice(0, 2)) {
+        const candidateSuggestions = await fetchSuggestionsFor(candidate);
+        if (candidateSuggestions.length > 0) {
+          fallbackQuery = candidate;
+          fallbackSuggestions = candidateSuggestions;
+          break;
+        }
+      }
+    }
+  }
   return {
     site: siteConfig.site,
     currency: siteConfig.currency,
     query: q,
     count: suggestions.length,
     suggestions,
+    hint,
+    fallbackQuery,
+    fallbackCount: fallbackSuggestions.length,
+    fallbackSuggestions,
   };
 }
 

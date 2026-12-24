@@ -530,7 +530,7 @@ export class SnapshotStore {
     return this.db.prepare('SELECT * FROM snapshot_runs WHERE run_id = ?').get(Number(runId));
   }
 
-  diffSnapshots({ fromRunId, toRunId, site, targetKey } = {}) {
+  diffSnapshots({ fromRunId, toRunId, site, targetKey, sourceType } = {}) {
     let fromRow = fromRunId !== undefined && fromRunId !== null ? this.#getRunById(fromRunId) : null;
     let toRow = toRunId !== undefined && toRunId !== null ? this.#getRunById(toRunId) : null;
     if ((fromRunId !== undefined && fromRunId !== null) && !fromRow) {
@@ -545,6 +545,7 @@ export class SnapshotStore {
       const params = [];
       const effectiveSite = site || fromRow?.site;
       const effectiveTarget = targetKey || fromRow?.target_key;
+      const effectiveSourceType = sourceType || fromRow?.source_type || null;
       if (effectiveSite) {
         conditions.push('site = ?');
         params.push(effectiveSite);
@@ -552,6 +553,10 @@ export class SnapshotStore {
       if (effectiveTarget) {
         conditions.push('target_key = ?');
         params.push(effectiveTarget);
+      }
+      if (effectiveSourceType) {
+        conditions.push('source_type = ?');
+        params.push(effectiveSourceType);
       }
       const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
       const rows = this.db
@@ -569,20 +574,20 @@ export class SnapshotStore {
       if (!toRow) toRow = rows[0];
       if (!fromRow) fromRow = rows.find((r) => Number(r.run_id) < Number(toRow.run_id)) || rows[1];
     } else if (!fromRow) {
+      const hasSourceType = toRow.source_type !== null && toRow.source_type !== undefined;
+      const sourceClause = hasSourceType ? " AND COALESCE(source_type, '') = COALESCE(?, '')" : '';
+      const lookupParams = [toRow.site, toRow.target_key];
+      if (hasSourceType) lookupParams.push(toRow.source_type);
+      lookupParams.push(toRow.captured_at_utc, toRow.captured_at_utc, toRow.run_id);
       const candidates = this.db
         .prepare(
           `SELECT * FROM snapshot_runs
            WHERE site = ? AND target_key = ?
+             ${sourceClause}
              AND (captured_at_utc < ? OR (captured_at_utc = ? AND run_id < ?))
            ORDER BY captured_at_utc DESC, run_id DESC LIMIT 1`,
         )
-        .all(
-          toRow.site,
-          toRow.target_key,
-          toRow.captured_at_utc,
-          toRow.captured_at_utc,
-          toRow.run_id,
-        );
+        .all(...lookupParams);
       if (!candidates.length) {
         throw new NoonToolError(
           ERROR_CODES.SNAPSHOT_NOT_FOUND,
@@ -760,6 +765,7 @@ export class SnapshotStore {
     return {
       site: toRow.site,
       targetKey: toRow.target_key,
+      sourceType: toRow.source_type || null,
       fromRun,
       toRun,
       fromRunId: Number(fromRow.run_id),
