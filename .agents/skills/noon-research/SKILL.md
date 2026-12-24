@@ -77,7 +77,7 @@ noon category data-storage --site egypt-en --fulfillment all --pages 1
 - **BSR is inside nudges.** Parse `best_seller_rank` and the `#N in <Category>` nudge text; normalized rows expose `bsr_numeric`, `best_seller_rank`, `bsr_category`.
 - **Reviews include machine translations.** `commentTranslation` / `titleTranslation` come from Noon; original Arabic/English text is preserved in `comment` / `title`. Use `--with-ai-summary` for Noon's official review summary.
 - **New-arrival and price-drop windows** are filter facets: `--new-arrivals 7_days|30_days|60_days`, `--price-drop 7_days|30_days|365_days`. Availability may differ by site; if a window returns no hits, report that honestly.
-- **Rate limit & circuit breaker.** The session serializes calls FIFO and enforces a minimum interval (default 1800ms, never below 1500ms). If Noon returns 403/429, a CAPTCHA or a JS/WAF challenge, the toolkit immediately stops and returns error code `WAF_OR_CAPTCHA_BLOCKED`. **Do not retry in a loop, do not bypass, do not spoof.** Ask the user to verify manually in the isolated Chrome window and resume later.
+- **Rate limit & circuit breaker.** The session serializes calls FIFO and enforces a minimum interval (default 1800ms, never below 1500ms). Transient cold-start `status: 0` network errors (`Failed to fetch`) are retried at most once and otherwise reported as `NETWORK_ERROR` (distinct from WAF). If Noon returns HTTP 403/429, a CAPTCHA or a JS/WAF challenge, the toolkit immediately stops with zero retries and returns `WAF_OR_CAPTCHA_BLOCKED`. **Do not retry WAF blocks in a loop, do not bypass, do not spoof.** Ask the user to verify manually in the isolated Chrome window and resume later.
 
 ## 5. Common Research Workflows
 
@@ -120,6 +120,6 @@ Every CLI command and MCP tool returns:
 ```json
 { "ok": true, "meta": { "command": "...", "site": "uae-en", "currency": "AED", "savedTo": null }, "data": {}, "error": null }
 ```
-On failure `ok=false` and `error` has `{ code, message, remediation, details }`. Important codes: `CHROME_NOT_FOUND`, `CHROME_NOT_READY`, `WAF_OR_CAPTCHA_BLOCKED`, `SITE_SWITCH_FAILED`, `INVALID_ARGS`, `SNAPSHOT_NOT_FOUND`, `UPSTREAM_HTTP_ERROR`.
+On failure `ok=false` and `error` has `{ code, message, remediation, details }`. Important codes: `CHROME_NOT_FOUND`, `CHROME_NOT_READY`, `WAF_OR_CAPTCHA_BLOCKED`, `NETWORK_ERROR`, `SITE_SWITCH_FAILED`, `INVALID_ARGS`, `SNAPSHOT_NOT_FOUND`, `UPSTREAM_HTTP_ERROR`.
 
-When `CHROME_NOT_READY` occurs, guide the user to run `noon browser start` (not to touch their main browser). When `WAF_OR_CAPTCHA_BLOCKED` occurs, stop the batch and inform the user.
+When `CHROME_NOT_READY` occurs, guide the user to run `noon browser start` (not to touch their main browser). When `NETWORK_ERROR` occurs on cold start, verify the isolated Chrome window can load Noon and retry once. When `WAF_OR_CAPTCHA_BLOCKED` occurs, stop the batch and inform the user.

@@ -23,6 +23,7 @@ import {
   getNoonHome,
   getChromeProfileDir,
   buildChromeLaunchArgs,
+  getManagedBrowserStatus,
   resolveOrLaunchCdp,
 } from '../src/core/browser-manager.mjs';
 import { NoonSession } from '../src/core/noon-session.mjs';
@@ -1386,4 +1387,100 @@ test('zero console.log guard: cdp-client and src/core contain no console.log cal
   }
   const mcpText = await fs.readFile(path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs'), 'utf8');
   assert.ok(!/console\.log\s*\(/.test(mcpText), 'console.log found in bin/noon-mcp.mjs');
+});
+
+test('regression: transient status=0 Failed to fetch retries once, persistent throws NETWORK_ERROR (never WAF), 403 throws WAF with 0 retries', async () => {
+  let attemptCount = 0;
+  let mode = 'recover';
+  const mockClient = {
+    connected: true,
+    on: () => () => {},
+    openWorkingTab: async () => ({ targetId: 't-net', sessionId: 's-net' }),
+    closeWorkingTab: async () => {},
+    close: async () => {},
+    send: async (method) => {
+      if (method === 'Page.navigate') return {};
+      if (method === 'Runtime.evaluate') {
+        attemptCount += 1;
+        if (mode === 'recover') {
+          if (attemptCount === 1) {
+            return { result: { value: { ok: false, status: 0, error: 'Failed to fetch', contentType: '', text: '' } } };
+          }
+          return {
+            result: {
+              value: { ok: true, status: 200, error: null, contentType: 'application/json', text: '{"suggestions":["ssd"]}', elapsedMs: 12 },
+            },
+          };
+        }
+        if (mode === 'persist') {
+          return { result: { value: { ok: false, status: 0, error: 'Failed to fetch', contentType: '', text: '' } } };
+        }
+        if (mode === 'waf403') {
+          return {
+            result: {
+              value: { ok: false, status: 403, error: null, contentType: 'text/html', text: '<html>Access Denied</html>', elapsedMs: 10 },
+            },
+          };
+        }
+      }
+      return {};
+    },
+  };
+
+  const session = new NoonSession({
+    cdpOptions: { ws: 'ws://127.0.0.1:9333/devtools/browser/net-test', navigationTimeoutMs: 50, navigationSettleMs: 0 },
+    minIntervalMs: 1500,
+    clientFactory: async () => mockClient,
+    logger: () => {},
+  });
+  // Pre-seed site context so evaluate only runs fetchApiJson
+  await session.connect();
+  session.siteContexts.set('uae-en', {
+    site: 'uae-en', currency: 'AED', locale: 'en-ae', country: 'ae',
+    cachedHeaders: { 'x-locale': 'en-ae', 'x-mp-country': 'ae', 'x-platform': 'web' },
+    coarseCity: 'Dubai', loggedInGuess: null,
+  });
+  session.currentSite = 'uae-en';
+
+  try {
+    // 1. Transient status=0 recovers on 1 retry
+    attemptCount = 0;
+    mode = 'recover';
+    const okRes = await session.fetchApiJson({ site: 'uae-en', url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/suggestions?q=ssd' });
+    assert.equal(attemptCount, 2);
+    assert.deepEqual(okRes.data, { suggestions: ['ssd'] });
+
+    // 2. Persistent status=0 throws NETWORK_ERROR (not WAF_OR_CAPTCHA_BLOCKED) after 1 retry
+    attemptCount = 0;
+    mode = 'persist';
+    await assert.rejects(
+      () => session.fetchApiJson({ site: 'uae-en', url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/suggestions?q=ssd' }),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.NETWORK_ERROR && err.details?.transient === true,
+    );
+    assert.equal(attemptCount, 2);
+
+    // 3. Real HTTP 403 throws WAF_OR_CAPTCHA_BLOCKED immediately with ZERO retries
+    attemptCount = 0;
+    mode = 'waf403';
+    await assert.rejects(
+      () => session.fetchApiJson({ site: 'uae-en', url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/suggestions?q=ssd' }),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+    );
+    assert.equal(attemptCount, 1);
+  } finally {
+    await session.close();
+  }
+});
+
+test('regression: getManagedBrowserStatus cleans up stale dead pid in browser.json', async () => {
+  const dir = await makeTempDir('stale-pid-');
+  await fs.writeFile(
+    path.join(dir, 'browser.json'),
+    JSON.stringify({ pid: 99999999, port: 59333, profileDir: path.join(dir, 'chrome-profile') }),
+    'utf8',
+  );
+  const status = await getManagedBrowserStatus({ noonHome: dir, port: 59333, probeTimeoutMs: 200 });
+  assert.equal(status.running, false);
+  assert.equal(status.pid, null);
+  await assert.rejects(() => fs.access(path.join(dir, 'browser.json')));
 });

@@ -11,9 +11,9 @@
     "noon-mcp": "./bin/noon-mcp.mjs"
   },
   "scripts": {
-    "test": "node --test --test-isolation=none tests/offline.test.mjs tests/toolkit.test.mjs",
-    "test:phase1": "node --test --test-isolation=none tests/offline.test.mjs",
-    "test:toolkit": "node --test --test-isolation=none tests/toolkit.test.mjs",
+    "test": "node --test --experimental-test-isolation=none tests/offline.test.mjs tests/toolkit.test.mjs",
+    "test:phase1": "node --test --experimental-test-isolation=none tests/offline.test.mjs",
+    "test:toolkit": "node --test --experimental-test-isolation=none tests/toolkit.test.mjs",
     "audit": "node src/audit-noon.mjs",
     "probe-http": "node src/probe-http.mjs",
     "export": "node src/export-report.mjs",

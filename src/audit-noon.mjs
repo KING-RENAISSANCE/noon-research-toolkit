@@ -1231,6 +1231,9 @@ export async function runAudit(options = {}) {
 
     // ---------- Persist Layer 1 sanitized samples ----------
     let networkWriteCount = 0;
+    // Deduplicate SSR snapshots by output file (keep latest snapshot per surface+page)
+    // and serialize writes to avoid concurrent same-path EPERM errors on Windows.
+    const dedupedSsrByFile = new Map();
     for (const snap of ssrSnapshots) {
       let name;
       if (snap.surface === 'category') name = `ssr-category-page${snap.page}.json`;
@@ -1239,9 +1242,12 @@ export async function runAudit(options = {}) {
       else if (snap.surface === 'search') name = 'ssr-search.json';
       else name = `ssr-other-${snap.surface}-${snap.page}.json`;
       const safeName = name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      dedupedSsrByFile.set(safeName, snap);
+    }
+    for (const [safeName, snap] of dedupedSsrByFile.entries()) {
       const sanitizedSnap = sanitizeJson(snap);
       const filePath = path.join(sanitizedDir, safeName);
-      pendingWrites.push(fs.writeFile(filePath, JSON.stringify(sanitizedSnap, null, 2), 'utf8'));
+      await fs.writeFile(filePath, JSON.stringify(sanitizedSnap, null, 2), 'utf8');
       summary.layer1.samples.push({
         kind: 'ssr',
         surface: snap.surface,

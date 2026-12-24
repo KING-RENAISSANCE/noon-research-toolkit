@@ -440,25 +440,25 @@ export class NoonSession {
         headers: mergedHeaders,
         body: hasBody ? (typeof body === 'string' ? body : JSON.stringify(body)) : null,
       });
-      let value;
-      try {
-        value = await this.#evaluate(script, { awaitPromise: true });
-      } catch (err) {
-        // First cold load on a fresh Chrome profile can trigger one client-side Noon locale redirect
-        // right after Page.loadEventFired, destroying the execution context once (not a WAF block).
-        if (/Inspected target navigated|Execution context was destroyed/i.test(err?.message || '')) {
-          await sleep(1500);
-          try {
-            value = await this.#evaluate(script, { awaitPromise: true });
-          } catch (retryErr) {
-            throw new NoonToolError(
-              ERROR_CODES.UPSTREAM_HTTP_ERROR,
-              `In-page fetch failed for ${url}: ${retryErr.message}`,
-              null,
-              { url },
-            );
+      const evaluateFetchOnce = async () => {
+        try {
+          return await this.#evaluate(script, { awaitPromise: true });
+        } catch (err) {
+          // First cold load on a fresh Chrome profile can trigger one client-side Noon locale redirect
+          // right after Page.loadEventFired, destroying the execution context once (not a WAF block).
+          if (/Inspected target navigated|Execution context was destroyed/i.test(err?.message || '')) {
+            await sleep(1500);
+            try {
+              return await this.#evaluate(script, { awaitPromise: true });
+            } catch (retryErr) {
+              throw new NoonToolError(
+                ERROR_CODES.NETWORK_ERROR,
+                `In-page fetch interrupted by navigation for ${url}: ${retryErr.message}`,
+                'Wait a moment for the isolated Chrome page to finish loading and retry once.',
+                { url, transient: true },
+              );
+            }
           }
-        } else {
           throw new NoonToolError(
             ERROR_CODES.UPSTREAM_HTTP_ERROR,
             `In-page fetch failed for ${url}: ${err.message}`,
@@ -466,6 +466,22 @@ export class NoonSession {
             { url },
           );
         }
+      };
+
+      const isTransientNetworkError = (res) => {
+        if (!res || typeof res !== 'object') return false;
+        const st = Number(res.status || 0);
+        const errMsg = typeof res.error === 'string' ? res.error : '';
+        return st === 0 && Boolean(errMsg);
+      };
+
+      let value = await evaluateFetchOnce();
+      if (isTransientNetworkError(value)) {
+        // Cold-start first fetch on a fresh Chrome profile can hit a transient status=0
+        // TypeError: Failed to fetch before the page/network stack settles. Allow at most
+        // ONE bounded retry strictly for status===0 network errors (NEVER for HTTP 403/429/CAPTCHA).
+        await sleep(1500);
+        value = await evaluateFetchOnce();
       }
       if (!value || typeof value !== 'object') {
         throw new NoonToolError(ERROR_CODES.UPSTREAM_HTTP_ERROR, `In-page fetch returned no result for ${url}.`);
@@ -473,11 +489,19 @@ export class NoonSession {
       const status = Number(value.status || 0);
       const contentType = String(value.contentType || '');
       const text = typeof value.text === 'string' ? value.text : '';
+      if (isTransientNetworkError(value)) {
+        throw new NoonToolError(
+          ERROR_CODES.NETWORK_ERROR,
+          `In-page network request did not complete for ${url} (status 0: ${value.error}).`,
+          'This is a network-layer error (not a WAF/CAPTCHA block). Verify the isolated Chrome window can load noon.com and retry.',
+          { url, status: 0, reason: `network_error: ${String(value.error).slice(0, 200)}`, transient: true },
+        );
+      }
       const blockCheck = detectBlockSignal({
         status,
         contentType,
         bodySnippet: text.slice(0, 4000),
-        error: value.error || null,
+        error: null,
       });
       if (blockCheck.blocked) {
         throw new NoonToolError(

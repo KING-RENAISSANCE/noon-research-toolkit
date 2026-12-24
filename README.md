@@ -16,7 +16,7 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 
 ## 环境要求
 
-- Node.js `>= 22.5.0`（推荐 Node 24 LTS，原生 `node:sqlite` 可用）
+- Node.js `>= 22.5.0`（推荐 Node 24 LTS；Node 22 下 `node:sqlite` 会向 `stderr` 打印 `ExperimentalWarning`，不影响 `stdout` JSON 输出）
 - Google Chrome（自动探测 Windows / macOS / Linux 常见路径，也可用 `NOON_CHROME_PATH` 或 `--chrome-path` 指定）
 - 依赖：`ws`、`exceljs`、`@modelcontextprotocol/sdk`、`zod`
 
@@ -31,6 +31,7 @@ npm link
 
 - 网络可直连 `registry.npmjs.org` 与 `www.noon.com` 时无需任何代理配置；若所在网络需要走代理，保留现有系统代理或环境变量 `HTTP_PROXY` / `HTTPS_PROXY`（Chrome 侧可选 `NOON_PROXY_URL`）即可。
 - `npm link` 后即可全局使用 `noon` 与 `noon-mcp`；未 link 时也可以用 `node bin/noon.mjs` / `node bin/noon-mcp.mjs`。
+- Windows 下若重复执行 `npm link` 遇到 `EEXIST`，先删除 `%APPDATA%\npm\` 下的旧 `noon` / `noon-mcp` shim 文件（`noon`、`noon.cmd`、`noon.ps1`、`noon-mcp`、`noon-mcp.cmd`、`noon-mcp.ps1`）再重跑 `npm link` 即可。
 
 ## 首次运行：启动专用隔离 Chrome
 
@@ -110,7 +111,11 @@ noon snapshot history N70139107V --site uae-en --days 90
 }
 ```
 
-若未 `npm link`，将 `command` 改为 `node`，`args` 改为 `["<仓库绝对路径>/bin/noon-mcp.mjs"]`。手动调试：`npm run mcp`。
+若未 `npm link`，或本机存在多版本 Node（例如会话默认 Node 22、系统安装了 Node 24），建议将 `command` 写成 Node 绝对路径、`args` 写成 `["<仓库绝对路径>/bin/noon-mcp.mjs"]` 最稳妥。手动调试：`npm run mcp`。
+
+> **客户端接入提示（WorkBuddy / Cursor / Claude Desktop 等）**：
+> - 手工编辑 `mcp.json` / `mcp_config.json` 后通常需要**完全重启客户端**才会重新加载。
+> - **WorkBuddy** 用户重启后，打开主界面 **「MCP 服务管理」→「我的 MCP」**，在 `noon-research` 条目下点击 **「信任」** 完成首次授权即可启用全部 15 个工具。
 
 ## Skill 与 Antigravity Plugin
 

@@ -323,19 +323,35 @@ export async function startManagedBrowser(options = {}) {
   };
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means the process exists but belongs to another privilege context.
+    return err?.code === 'EPERM';
+  }
+}
+
 export async function getManagedBrowserStatus(options = {}) {
   const noonHome = getNoonHome(options.noonHome);
   const profileDir = getChromeProfileDir(noonHome);
   const port = resolvePort(options);
   const version = await queryLoopbackDebuggerVersion(port, options.probeTimeoutMs ?? 1500);
   const state = readBrowserState(noonHome);
+  let pid = state && state.port === port ? state.pid ?? null : null;
+  if (!version && pid && !isPidAlive(pid)) {
+    removeBrowserState(noonHome);
+    pid = null;
+  }
   return {
     running: Boolean(version),
     port,
     wsUrl: version ? version.wsUrl : null,
     browser: version ? version.browser : null,
     profileDir,
-    pid: state && state.port === port ? state.pid ?? null : null,
+    pid,
   };
 }
 
