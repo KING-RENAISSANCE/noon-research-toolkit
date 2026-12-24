@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Local runtime state & Chrome profiles
+.noon-cli/
+.live-tmp/
+.chrome-*/
+tests/.tmp-*/
+
+# Captured samples, exports, and local SQLite databases
+samples/
+exports/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Logs, temp files, and env secrets
+*.log
+*.tmp
+.env
+.env.*
+.DS_Store
+Thumbs.db

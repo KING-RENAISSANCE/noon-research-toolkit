@@ -1,0 +1,11 @@
+{
+  "name": "noon-research",
+  "displayName": "Noon Market Research",
+  "version": "1.0.0",
+  "description": "Local-first Noon UAE/Saudi/Egypt market research toolkit with isolated Chrome CDP, SQLite time-series snapshots, and ad-aware analytics.",
+  "suggestedPrompts": [
+    "Analyze the Noon UAE data-storage category market structure and top brands.",
+    "Find new-arrival breakout products in Noon Saudi Arabia and compare prices with UAE.",
+    "Run a Noon snapshot diff for data-storage and summarize price and BSR movers."
+  ]
+}

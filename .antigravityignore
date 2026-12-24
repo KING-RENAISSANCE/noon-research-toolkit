@@ -1,0 +1,5 @@
+node_modules/
+*.log
+*.tmp
+samples/raw/
+.DS_Store

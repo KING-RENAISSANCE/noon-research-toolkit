@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "noon-research": {
+      "command": "noon-mcp",
+      "args": [],
+      "env": {
+        "NOON_HOME": "C:\\Users\\<you>\\.noon-cli"
+      }
+    }
+  }
+}

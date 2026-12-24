@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "noon-research": {
+      "command": "noon-mcp",
+      "args": []
+    }
+  }
+}

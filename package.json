@@ -1,0 +1,29 @@
+{
+  "name": "noon-research-toolkit",
+  "version": "1.0.0",
+  "description": "Local-first Noon multi-site market research toolkit (CLI + MCP server + cross-agent Skill + SQLite snapshots).",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "bin": {
+    "noon": "./bin/noon.mjs",
+    "noon-mcp": "./bin/noon-mcp.mjs"
+  },
+  "scripts": {
+    "test": "node --test --test-isolation=none tests/offline.test.mjs tests/toolkit.test.mjs",
+    "test:phase1": "node --test --test-isolation=none tests/offline.test.mjs",
+    "test:toolkit": "node --test --test-isolation=none tests/toolkit.test.mjs",
+    "audit": "node src/audit-noon.mjs",
+    "probe-http": "node src/probe-http.mjs",
+    "export": "node src/export-report.mjs",
+    "noon": "node bin/noon.mjs",
+    "mcp": "node bin/noon-mcp.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "exceljs": "^4.4.0",
+    "ws": "^8.23.4",
+    "zod": "^4.6.7"
+  }
+}

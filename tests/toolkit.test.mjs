@@ -1,0 +1,1389 @@
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import ExcelJS from 'exceljs';
+
+import {
+  ERROR_CODES,
+  NoonToolError,
+  makeOkEnvelope,
+  makeErrorEnvelope,
+} from '../src/core/errors.mjs';
+import {
+  SITES,
+  resolveSite,
+  normalizeCategorySlug,
+  normalizeSkuInput,
+} from '../src/core/site-registry.mjs';
+import {
+  DEFAULT_ISOLATED_PORT,
+  getNoonHome,
+  getChromeProfileDir,
+  buildChromeLaunchArgs,
+  resolveOrLaunchCdp,
+} from '../src/core/browser-manager.mjs';
+import { NoonSession } from '../src/core/noon-session.mjs';
+import {
+  SLIM_PRODUCT_COLUMNS,
+  parseBsrInfo,
+  normalizeCatalogHit,
+  buildCatalogApiUrl,
+  fetchCategory,
+  fetchSearch,
+  fetchSuggestions,
+  fetchReviews,
+  fetchPdp,
+} from '../src/core/noon-api.mjs';
+import {
+  dedupeProducts,
+  computeQuantiles,
+  computeMarketSummary,
+  findNewWinners,
+} from '../src/core/analytics.mjs';
+import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
+import { exportDataToFile } from '../src/core/exporters.mjs';
+
+const TMP_ROOT = path.join(process.cwd(), 'tests', '.tmp-toolkit');
+const REPO_ROOT = process.cwd();
+
+async function makeTempDir(prefix = 'case-') {
+  await fs.mkdir(TMP_ROOT, { recursive: true });
+  return fs.mkdtemp(path.join(TMP_ROOT, prefix));
+}
+
+after(async () => {
+  await fs.rm(TMP_ROOT, { recursive: true, force: true });
+});
+
+// Spawns a child process using regular temp files for stdio (no named pipes, works in
+// sandboxed environments while still exercising real stdin/stdout child-process behavior).
+async function runProcessWithFiles(args, { stdinText = '', timeoutMs = 20000, env } = {}) {
+  const dir = await makeTempDir('proc-');
+  const inPath = path.join(dir, 'stdin.txt');
+  const outPath = path.join(dir, 'stdout.txt');
+  const errPath = path.join(dir, 'stderr.txt');
+  await fs.writeFile(inPath, stdinText, 'utf8');
+  await fs.writeFile(outPath, '', 'utf8');
+  await fs.writeFile(errPath, '', 'utf8');
+  const inFd = fsSync.openSync(inPath, 'r');
+  const outFd = fsSync.openSync(outPath, 'w');
+  const errFd = fsSync.openSync(errPath, 'w');
+  let child;
+  try {
+    child = spawn(process.execPath, args, {
+      cwd: REPO_ROOT,
+      stdio: [inFd, outFd, errFd],
+      env: { ...process.env, ...(env || {}) },
+      windowsHide: true,
+    });
+  } finally {
+    fsSync.closeSync(inFd);
+    fsSync.closeSync(outFd);
+    fsSync.closeSync(errFd);
+  }
+  const result = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      reject(new Error(`Child process timed out after ${timeoutMs}ms: ${args.join(' ')}`));
+    }, timeoutMs);
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+  const stdout = await fs.readFile(outPath, 'utf8');
+  const stderr = await fs.readFile(errPath, 'utf8');
+  await fs.rm(dir, { recursive: true, force: true });
+  return { ...result, stdout, stderr };
+}
+
+// ---------------------------------------------------------------------------
+// Review Focus 1 + Task 2: site registry, slug/SKU normalization, API URL builder
+// ---------------------------------------------------------------------------
+
+test('site-registry: five sites, currencies/locales, category aliases/URLs and SKU normalization', () => {
+  assert.deepEqual(Object.keys(SITES).sort(), ['egypt-en', 'saudi-ar', 'saudi-en', 'uae-ar', 'uae-en']);
+  assert.equal(resolveSite().site, 'uae-en');
+  assert.equal(resolveSite('uae-en').currency, 'AED');
+  assert.equal(resolveSite('saudi-en').currency, 'SAR');
+  assert.equal(resolveSite('saudi-en').locale, 'en-sa');
+  assert.equal(resolveSite('saudi-en').country, 'sa');
+  assert.equal(resolveSite('egypt-en').currency, 'EGP');
+  assert.equal(resolveSite('egypt-en').locale, 'en-eg');
+  assert.throws(
+    () => resolveSite('mars-en'),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  const alias = normalizeCategorySlug('data-storage');
+  assert.equal(
+    alias.slug,
+    'electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage',
+  );
+  assert.equal(alias.inferredSite, null);
+
+  const fromUrl = normalizeCategorySlug(
+    'https://www.noon.com/saudi-en/electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage/?page=2',
+  );
+  assert.equal(fromUrl.inferredSite, 'saudi-en');
+  assert.equal(
+    fromUrl.slug,
+    'electronics-and-mobiles/computers-and-accessories/computer-accessories/data-storage',
+  );
+
+  const custom = normalizeCategorySlug('/some/custom/category/');
+  assert.equal(custom.slug, 'some/custom/category');
+  assert.throws(
+    () => normalizeCategorySlug('   '),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  const rawSku = normalizeSkuInput('N70139107V');
+  assert.equal(rawSku.sku, 'N70139107V');
+  assert.equal(rawSku.pdpUrl, null);
+  assert.equal(rawSku.inferredSite, null);
+
+  const urlSku = normalizeSkuInput(
+    'https://www.noon.com/uae-en/nv3-4tb-ssd/N70139107V/p/?o=abc',
+  );
+  assert.equal(urlSku.sku, 'N70139107V');
+  assert.equal(urlSku.inferredSite, 'uae-en');
+  assert.ok(urlSku.pdpUrl.includes('/N70139107V/p/'));
+});
+
+test('buildCatalogApiUrl: default fulfillment=all omits facet, supports all filters and search', () => {
+  const base = buildCatalogApiUrl({
+    site: 'uae-en',
+    slugOrSearch: 'data-storage',
+    isSearch: false,
+    page: 1,
+  });
+  assert.ok(base.startsWith('https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/electronics-and-mobiles/'));
+  assert.ok(base.includes('/data-storage/?'));
+  assert.ok(base.includes('ps=true'));
+  assert.ok(base.includes('page=1'));
+  assert.ok(base.includes('sort[by]=popularity'));
+  assert.ok(!base.includes('f[fulfillment]'));
+
+  const filtered = buildCatalogApiUrl({
+    site: 'saudi-en',
+    slugOrSearch: 'data-storage',
+    isSearch: false,
+    page: 3,
+    fulfillment: 'rocket',
+    sort: 'price_asc',
+    newArrivals: '30_days',
+    priceDrop: '365_days',
+    brand: 'Samsung',
+    partner: 'noon',
+  });
+  assert.ok(filtered.includes('page=3'));
+  assert.ok(filtered.includes('f[fulfillment][]=rocket'));
+  assert.ok(filtered.includes('f[new_arrivals][]=30_days'));
+  assert.ok(filtered.includes('f[min_offer_price][]=365_days'));
+  assert.ok(filtered.includes('f[brand][]=Samsung'));
+  assert.ok(filtered.includes('f[partner][]=noon'));
+  assert.ok(filtered.includes('sort[by]=price'));
+  assert.ok(filtered.includes('sort[dir]=asc'));
+
+  const search = buildCatalogApiUrl({
+    site: 'egypt-en',
+    isSearch: true,
+    query: 'ssd 1tb',
+    page: 2,
+    fulfillment: 'express',
+  });
+  assert.ok(search.startsWith('https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/search/?'));
+  assert.ok(search.includes('q=ssd%201tb'));
+  assert.ok(search.includes('page=2'));
+  assert.ok(search.includes('f[fulfillment][]=express'));
+
+  assert.throws(
+    () => buildCatalogApiUrl({ site: 'uae-en', slugOrSearch: 'data-storage', fulfillment: 'teleport' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => buildCatalogApiUrl({ site: 'uae-en', slugOrSearch: 'data-storage', newArrivals: '99_days' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+});
+
+test('envelopes: ok and structured error envelopes', () => {
+  const ok = makeOkEnvelope({ command: 'doctor', site: 'uae-en' }, { hello: 'world' });
+  assert.deepEqual(ok, {
+    ok: true,
+    meta: { command: 'doctor', site: 'uae-en' },
+    data: { hello: 'world' },
+    error: null,
+  });
+  const err = new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked', 'verify manually', { status: 403 });
+  const envelope = makeErrorEnvelope({ command: 'category' }, err);
+  assert.equal(envelope.ok, false);
+  assert.equal(envelope.data, null);
+  assert.equal(envelope.error.code, 'WAF_OR_CAPTCHA_BLOCKED');
+  assert.equal(envelope.error.remediation, 'verify manually');
+  assert.deepEqual(envelope.error.details, { status: 403 });
+});
+
+// ---------------------------------------------------------------------------
+// Review Focus 2: isolated port 9333 & loopback safety
+// ---------------------------------------------------------------------------
+
+test('browser-manager: isolated port 9333, <NOON_HOME>/chrome-profile, no --no-proxy-server, non-loopback rejected', async () => {
+  assert.equal(DEFAULT_ISOLATED_PORT, 9333);
+  assert.equal(getNoonHome('/tmp/noon-home'), '/tmp/noon-home');
+  assert.equal(getChromeProfileDir('/tmp/noon-home'), path.join('/tmp/noon-home', 'chrome-profile'));
+
+  const args = buildChromeLaunchArgs({
+    profileDir: 'C:\\noon-home\\chrome-profile',
+    port: 9333,
+  });
+  assert.ok(args.includes('--user-data-dir=C:\\noon-home\\chrome-profile'));
+  assert.ok(args.includes('--remote-debugging-port=9333'));
+  assert.ok(args.includes('--no-first-run'));
+  assert.ok(args.includes('--no-default-browser-check'));
+  assert.ok(!args.some((a) => /--no-proxy-server/i.test(a)));
+  assert.ok(!args.some((a) => /--proxy-server/i.test(a)));
+
+  const withProxy = buildChromeLaunchArgs({
+    profileDir: '/tmp/profile',
+    port: 9334,
+    startUrl: 'https://www.noon.com/uae-en/',
+    proxyServer: 'http://127.0.0.1:17897',
+  });
+  assert.ok(withProxy.includes('--proxy-server=http://127.0.0.1:17897'));
+  assert.ok(withProxy.includes('https://www.noon.com/uae-en/'));
+  assert.ok(!withProxy.some((a) => /--no-proxy-server/i.test(a)));
+
+  await assert.rejects(
+    async () => resolveOrLaunchCdp({ ws: 'ws://example.com:9222/devtools/browser/x' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  await assert.rejects(
+    async () => resolveOrLaunchCdp({ ws: 'http://127.0.0.1:9222/devtools/browser/x' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  const wsResolved = await resolveOrLaunchCdp({ ws: 'ws://localhost:9333/devtools/browser/mock' });
+  assert.equal(wsResolved.source, 'cdp-ws');
+  assert.equal(wsResolved.autoLaunched, false);
+  assert.equal(wsResolved.port, 9333);
+});
+
+// ---------------------------------------------------------------------------
+// Review Focus 3 + Task 4: NoonSession cross-site switch, header cache, FIFO, WAF stop
+// ---------------------------------------------------------------------------
+
+const MOCK_SITE_HEADERS = {
+  'uae-en': {
+    'x-locale': 'en-ae',
+    'x-mp-country': 'ae',
+    'x-ecom-zonecode': 'uae-zone',
+    'x-rocket-enabled': 'true',
+    'x-platform': 'web',
+  },
+  'saudi-en': {
+    'x-locale': 'en-sa',
+    'x-mp-country': 'sa',
+    'x-ecom-zonecode': 'saudi-zone',
+    'x-platform': 'web',
+  },
+  'egypt-en': {
+    'x-locale': 'en-eg',
+    'x-mp-country': 'eg',
+    'x-ecom-zonecode': 'egypt-zone',
+    'x-platform': 'web',
+  },
+};
+
+function createMockCdpClient(state) {
+  const listeners = new Map();
+  const emit = (method, params) => {
+    const handlers = listeners.get(method);
+    if (!handlers) return;
+    for (const handler of Array.from(handlers)) handler(params, undefined);
+  };
+  return {
+    connected: false,
+    async connect() {
+      this.connected = true;
+    },
+    on(method, handler) {
+      if (!listeners.has(method)) listeners.set(method, new Set());
+      listeners.get(method).add(handler);
+      return () => listeners.get(method)?.delete(handler);
+    },
+    async send(method, params = {}) {
+      if (method === 'Target.createTarget') return { targetId: 'mock-tab-1' };
+      if (method === 'Target.attachToTarget') return { sessionId: 'mock-session-1' };
+      if (method === 'Target.closeTarget') {
+        state.closedTargets.push(params.targetId);
+        return { success: true };
+      }
+      if (method === 'Network.enable' || method === 'Page.enable' || method === 'Runtime.enable') {
+        return {};
+      }
+      if (method === 'Page.navigate') {
+        const url = params.url;
+        state.navigations.push(url);
+        const match = url.match(/noon\.com\/([^/]+)\//);
+        const site = match ? match[1] : 'uae-en';
+        state.currentSite = site;
+        const headers = {
+          ...(MOCK_SITE_HEADERS[site] || MOCK_SITE_HEADERS['uae-en']),
+          cookie: 'secret-cookie-value',
+          authorization: 'Bearer secret-token',
+        };
+        setTimeout(() => {
+          state.navSeq += 1;
+          emit('Network.requestWillBeSent', {
+            requestId: `req-${state.navSeq}`,
+            request: {
+              url: `https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/${site}/?ps=true`,
+              method: 'GET',
+              headers,
+            },
+          });
+          emit('Page.loadEventFired', { timestamp: Date.now() / 1000 });
+        }, 2);
+        return { frameId: 'frame-1' };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expression = String(params.expression || '');
+        if (expression.includes('document.documentElement')) {
+          const site = state.currentSite || 'uae-en';
+          return {
+            result: {
+              type: 'object',
+              value: {
+                lang: site === 'saudi-en' ? 'en-sa' : site === 'egypt-en' ? 'en-eg' : 'en-ae',
+                hasSignIn: false,
+                hasSignOut: true,
+                coarseCity:
+                  site === 'saudi-en' ? 'Riyadh' : site === 'egypt-en' ? 'Cairo' : 'Dubai',
+              },
+            },
+          };
+        }
+        if (expression.includes('fetch(spec.url, init)')) {
+          const specMatch = expression.match(/const spec = (\{[^\n]+\});/);
+          const initMatch = expression.match(/const init = (\{[^\n]+\});/);
+          const spec = JSON.parse(specMatch[1]);
+          const init = JSON.parse(initMatch[1]);
+          state.fetchCalls.push({
+            url: spec.url,
+            method: spec.method,
+            headers: init.headers,
+            body: init.body,
+            at: Date.now(),
+          });
+          if (state.blockAll || spec.url.includes('blockme')) {
+            const body = '<html><body>Access Denied Reference #18.abc. Akamai</body></html>';
+            return {
+              result: {
+                type: 'object',
+                value: {
+                  ok: false,
+                  status: 403,
+                  url: spec.url,
+                  contentType: 'text/html',
+                  byteLength: body.length,
+                  elapsedMs: 4,
+                  truncated: false,
+                  text: body,
+                  error: null,
+                },
+              },
+            };
+          }
+          const payload = {
+            hits: [{ sku: 'N1', name: 'Test SSD', price: 100, sale_price: 90 }],
+            nbHits: 1,
+            nbPages: 1,
+            user: { email: 'private@example.com' },
+          };
+          const text = JSON.stringify(payload);
+          return {
+            result: {
+              type: 'object',
+              value: {
+                ok: true,
+                status: 200,
+                url: spec.url,
+                contentType: 'application/json',
+                byteLength: text.length,
+                elapsedMs: 5,
+                truncated: false,
+                text,
+                error: null,
+              },
+            },
+          };
+        }
+        return { result: { type: 'undefined' } };
+      }
+      return {};
+    },
+    async openWorkingTab() {
+      return { targetId: 'mock-tab-1', sessionId: 'mock-session-1' };
+    },
+    async closeWorkingTab(targetId) {
+      state.closedTargets.push(targetId);
+    },
+    async close() {
+      state.closedClient = true;
+      this.connected = false;
+    },
+  };
+}
+
+test('Review Focus 3: NoonSession switches UAE->Saudi->Egypt, caches headers, sanitizes, serializes FIFO and stops on WAF', async () => {
+  const state = {
+    currentSite: 'uae-en',
+    navigations: [],
+    fetchCalls: [],
+    closedTargets: [],
+    closedClient: false,
+    navSeq: 0,
+    blockAll: false,
+  };
+  const session = new NoonSession({
+    cdpOptions: { ws: 'ws://127.0.0.1:9333/devtools/browser/mock', navigationSettleMs: 5 },
+    minIntervalMs: 10,
+    clientFactory: () => createMockCdpClient(state),
+  });
+  assert.ok(session.minIntervalMs >= 1500, 'min throttle must be clamped to >= 1500ms');
+
+  await session.connect();
+  try {
+    const uaeCtx = await session.ensureSiteContext('uae-en');
+    assert.equal(uaeCtx.currency, 'AED');
+    assert.equal(uaeCtx.cachedHeaders['x-locale'], 'en-ae');
+    assert.equal(uaeCtx.cachedHeaders['x-mp-country'], 'ae');
+    assert.equal(uaeCtx.cachedHeaders['x-ecom-zonecode'], 'uae-zone');
+    assert.equal(uaeCtx.coarseCity, 'Dubai');
+    assert.equal(uaeCtx.loggedInGuess, true);
+
+    const saudiCtx = await session.ensureSiteContext('saudi-en');
+    assert.equal(saudiCtx.currency, 'SAR');
+    assert.equal(saudiCtx.locale, 'en-sa');
+    assert.equal(saudiCtx.cachedHeaders['x-locale'], 'en-sa');
+    assert.equal(saudiCtx.cachedHeaders['x-mp-country'], 'sa');
+    assert.equal(saudiCtx.cachedHeaders['x-ecom-zonecode'], 'saudi-zone');
+    assert.equal(saudiCtx.coarseCity, 'Riyadh');
+
+    const egyptCtx = await session.ensureSiteContext('egypt-en');
+    assert.equal(egyptCtx.currency, 'EGP');
+    assert.equal(egyptCtx.cachedHeaders['x-locale'], 'en-eg');
+    assert.equal(egyptCtx.cachedHeaders['x-mp-country'], 'eg');
+    assert.equal(egyptCtx.cachedHeaders['x-ecom-zonecode'], 'egypt-zone');
+
+    assert.deepEqual(state.navigations, [
+      'https://www.noon.com/uae-en/',
+      'https://www.noon.com/saudi-en/',
+      'https://www.noon.com/egypt-en/',
+    ]);
+
+    // Calling UAE switches the working tab back and caches the UAE headers.
+    const uaeResult = await session.fetchApiJson({
+      site: 'uae-en',
+      url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/search/?q=ssd',
+      headers: { Cookie: 'should-not-replay', Authorization: 'Bearer nope', 'x-custom': 'ok' },
+    });
+    assert.equal(state.navigations[3], 'https://www.noon.com/uae-en/');
+    assert.equal(uaeResult.siteContext.currency, 'AED');
+    assert.equal(uaeResult.data.user.email, '[REDACTED]');
+    const uaeFetch = state.fetchCalls[0];
+    assert.equal(uaeFetch.headers['x-locale'], 'en-ae');
+    assert.equal(uaeFetch.headers['x-mp-country'], 'ae');
+    assert.equal(uaeFetch.headers['x-ecom-zonecode'], 'uae-zone');
+    assert.equal(uaeFetch.headers['x-custom'], 'ok');
+    assert.equal(uaeFetch.headers.cookie, undefined);
+    assert.equal(uaeFetch.headers.authorization, undefined);
+    assert.ok(!JSON.stringify(uaeFetch.headers).includes('secret-cookie-value'));
+    assert.ok(!JSON.stringify(uaeFetch.headers).includes('secret-token'));
+
+    // Concurrent calls must run FIFO in call order.
+    const beforeFifo = state.fetchCalls.length;
+    const [r1, r2] = await Promise.all([
+      session.fetchApiJson({ site: 'uae-en', url: 'https://www.noon.com/_vs/fifo-1' }),
+      session.fetchApiJson({ site: 'uae-en', url: 'https://www.noon.com/_vs/fifo-2' }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(state.fetchCalls.length, beforeFifo + 2);
+    assert.ok(state.fetchCalls[beforeFifo].url.endsWith('/_vs/fifo-1'));
+    assert.ok(state.fetchCalls[beforeFifo + 1].url.endsWith('/_vs/fifo-2'));
+    const gap = state.fetchCalls[beforeFifo + 1].at - state.fetchCalls[beforeFifo].at;
+    assert.ok(gap >= 1400, `expected >=1500ms throttle between requests, got ${gap}ms`);
+
+    // WAF/block response stops immediately with structured error.
+    state.blockAll = true;
+    await assert.rejects(
+      async () => session.fetchApiJson({ site: 'uae-en', url: 'https://www.noon.com/_vs/blockme' }),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+    );
+  } finally {
+    await session.close();
+  }
+  assert.ok(state.closedTargets.includes('mock-tab-1'));
+  assert.equal(state.closedClient, true);
+  assert.equal(state.navigations.length >= 4, true);
+});
+
+// ---------------------------------------------------------------------------
+// Review Focus 4 + Task 5/6: normalization, API fetchers, ad separation & analytics
+// ---------------------------------------------------------------------------
+
+test('noon-api: parseBsrInfo and normalizeCatalogHit produce all canonical slim columns', () => {
+  assert.deepEqual(
+    parseBsrInfo({
+      best_seller_rank: '#16',
+      nudges: [{ text: '#16 in Internal Solid State Drives' }],
+    }),
+    {
+      best_seller_rank: '#16',
+      bsr_numeric: 16,
+      bsr_category: 'Internal Solid State Drives',
+    },
+  );
+  assert.deepEqual(parseBsrInfo({ nudges: [{ text: '#4 in USB Flash Drives' }] }), {
+    best_seller_rank: '#4',
+    bsr_numeric: 4,
+    bsr_category: 'USB Flash Drives',
+  });
+  assert.deepEqual(parseBsrInfo({}), {
+    best_seller_rank: null,
+    bsr_numeric: null,
+    bsr_category: null,
+  });
+
+  const hit = {
+    sku: 'N53426768A',
+    catalog_sku: 'N53426768A',
+    sku_config: 'N53426768A',
+    offer_code: 'offer-1',
+    brand: 'Samsung',
+    brand_code: 'samsung',
+    name: '4TB 870 EVO SSD',
+    price: 5999,
+    sale_price: 2760,
+    best_price: { tag_v2: { best_price: 2660 } },
+    is_ad: true,
+    flags: ['rocket', 'nano'],
+    stock: 1,
+    deal_tag: { text: 'Mega Deal' },
+    nudges: [{ text: '#16 in Internal Solid State Drives' }],
+    product_rating: { value: 3.9, count: 241 },
+    best_seller_rank: '#16',
+    is_bestseller: false,
+    store_name: 'Linglong Technology',
+    partner_ratings_sellerlab: { partner_rating: 4.3, positive_seller_rating: 87, num_of_rating: 135 },
+    estimated_delivery_date: 'GET IN <b>1 HR 30 MINS</b>',
+    pdp_url: '/4tb-870-evo/N53426768A/p/?o=offer-1',
+    image_url: 'https://f.nooncdn.com/p/x.jpg',
+  };
+  const row = normalizeCatalogHit(hit, {
+    site: 'uae-en',
+    currency: 'AED',
+    page: 1,
+    rankOnPage: 2,
+    capturedAtUtc: '2026-12-24T00:00:00Z',
+  });
+  for (const col of SLIM_PRODUCT_COLUMNS) {
+    assert.ok(Object.prototype.hasOwnProperty.call(row, col), `missing column ${col}`);
+  }
+  assert.equal(row.site, 'uae-en');
+  assert.equal(row.currency, 'AED');
+  assert.equal(row.page, 1);
+  assert.equal(row.rank_on_page, 2);
+  assert.equal(row.is_sponsored, true);
+  assert.equal(row.bsr_numeric, 16);
+  assert.equal(row.bsr_category, 'Internal Solid State Drives');
+  assert.equal(row.seller_name, 'Linglong Technology');
+  assert.equal(row.seller_rating, 4.3);
+  assert.equal(row.seller_positive_pct, 87);
+  assert.equal(row.seller_rating_count, 135);
+  assert.equal(row.best_price, 2660);
+  assert.equal(row.discount_pct, 53.99);
+  assert.equal(row.is_express, true);
+  assert.equal(row.fulfillment_type, 'rocket');
+  assert.equal(row.delivery_eta, 'GET IN 1 HR 30 MINS');
+  assert.equal(row.rating_value, 3.9);
+  assert.equal(row.rating_count, 241);
+  assert.equal(row.deal_tag, 'Mega Deal');
+  assert.ok(row.badges_or_nudges.includes('#16 in Internal Solid State Drives'));
+  assert.ok(row.product_url.startsWith('https://www.noon.com/uae-en/'));
+  assert.ok(row.product_url.includes('/p/'));
+});
+
+test('noon-api: category/search/suggest/reviews/pdp fetchers call expected endpoints and normalize results', async () => {
+  const calls = [];
+  const mockSession = {
+    async fetchApiJson({ site, url, method, headers, body }) {
+      calls.push({ site, url, method, headers, body });
+      if (url.includes('/search/')) {
+        return {
+          data: {
+            hits: [
+              { sku: 'N1', name: 'Organic SSD', brand: 'Samsung', price: 200, sale_price: 150, is_ad: false },
+              { sku: 'N1', name: 'Ad SSD', brand: 'Samsung', price: 200, sale_price: 150, is_ad: true },
+              { sku: 'N2', name: 'Second SSD', brand: 'Apple', price: 100, sale_price: 100, is_ad: false },
+            ],
+            nbHits: 2,
+            nbPages: 1,
+            facets: [{ code: 'brand', name: 'Brand', data: [] }],
+            breadcrumbs: [{ name: 'Home', code: '' }],
+          },
+        };
+      }
+      if (url.includes('/u/electronics-and-mobiles/')) {
+        return {
+          data: {
+            hits: [
+              { sku: 'N1', name: 'Organic SSD', brand: 'Samsung', price: 200, sale_price: 150, is_ad: false },
+              { sku: 'N1', name: 'Ad SSD', brand: 'Samsung', price: 200, sale_price: 150, is_ad: true },
+              { sku: 'N2', name: 'Second SSD', brand: 'Apple', price: 100, sale_price: 100, is_ad: false },
+            ],
+            nbHits: 60,
+            nbPages: 2,
+          },
+        };
+      }
+      if (url.includes('/suggestions')) {
+        return { data: { suggestions: [{ query: 'ssd 1tb' }, { query: 'ssd 2tb' }, 'ssd samsung'] } };
+      }
+      if (url.includes('/images-list')) {
+        return {
+          data: {
+            totalCount: 2,
+            images: [
+              {
+                id: 'r1',
+                sku: 'N1',
+                rating: 5,
+                title: 'Great',
+                comment: 'ممتاز',
+                commentTranslation: 'Excellent',
+                language: 'ar',
+                updatedAt: '2026-12-01T00:00:00Z',
+                helpfulCount: 3,
+                isVerifiedPurchase: true,
+                productGroupVariant: [{ name: 'Storage Capacity', value: '1 TB' }],
+              },
+            ],
+          },
+        };
+      }
+      if (url.includes('/ai-summary/get')) {
+        return { data: { showSummary: true, reviewsSummary: 'Fast and reliable.' } };
+      }
+      if (url.includes('/pdp/carousels')) {
+        return {
+          data: {
+            same_brand: {
+              hits: [
+                {
+                  sku: 'C1',
+                  name: 'Competitor SSD',
+                  brand: 'Samsung',
+                  price: 199,
+                  sale_price: 179,
+                  deal_expires: '2026-12-24T23:59:59Z',
+                },
+              ],
+            },
+            other_brands: { hits: [] },
+            sponsored: { hits: [] },
+            vertical_sponsored: { hits: [] },
+          },
+        };
+      }
+      throw new Error(`unexpected URL ${url}`);
+    },
+    async loadPageSnapshot({ site, url }) {
+      return {
+        site,
+        url,
+        title: 'Kingston NV3 SSD - Noon',
+        ldJson: [
+          {
+            '@type': 'Product',
+            name: 'Kingston NV3 1TB SSD',
+            description: 'Fast NVMe SSD',
+            sku: 'N70139107V',
+            brand: { '@type': 'Brand', name: 'Kingston' },
+            manufacturer: { name: 'Kingston' },
+            model: 'SNV3S/1000G',
+            color: 'Blue',
+            image: ['https://f.nooncdn.com/p/a.jpg'],
+            additionalProperty: [
+              { name: 'Storage Capacity', value: '1 TB' },
+              { name: 'Interface', value: 'PCIe Gen 4' },
+            ],
+            aggregateRating: { ratingValue: 4.7, reviewCount: 50, bestRating: 5 },
+            offers: {
+              price: 2100,
+              priceCurrency: 'AED',
+              validFrom: '2026-12-24T00:00:00Z',
+              priceValidUntil: '2026-12-24T23:59:59.999Z',
+              availability: 'https://schema.org/InStock',
+              seller: { name: 'LUXENTRA STORE' },
+              priceSpecification: { price: 2245, priceCurrency: 'AED' },
+            },
+            review: [{ datePublished: '2026-01-10T00:00:00Z' }, { datePublished: '2026-03-10T00:00:00Z' }],
+          },
+        ],
+        otherOffersCount: 4,
+        otherOffersText: '4 other sellers',
+        capturedNetworkJson: [{ url: 'https://www.noon.com/_vs/x', data: {} }],
+      };
+    },
+  };
+
+  const category = await fetchCategory(mockSession, {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    pages: 1,
+    excludeAds: true,
+    dedupe: true,
+    newArrivals: '30_days',
+  });
+  assert.equal(category.site, 'uae-en');
+  assert.equal(category.currency, 'AED');
+  assert.equal(category.rawRowCount, 3);
+  assert.equal(category.adCount, 1);
+  assert.equal(category.uniqueSkuCount, 2);
+  assert.equal(category.items.length, 2);
+  assert.ok(category.items.every((item) => !item.is_sponsored));
+  assert.equal(category.nbHits, 60);
+  assert.equal(category.nbPages, 2);
+  assert.ok(calls[0].url.includes('/u/electronics-and-mobiles/'));
+  assert.ok(calls[0].url.includes('f[new_arrivals][]=30_days'));
+  assert.ok(!calls[0].url.includes('f[fulfillment]'));
+
+  const search = await fetchSearch(mockSession, { site: 'saudi-en', query: 'ssd', pages: 1 });
+  assert.equal(search.site, 'saudi-en');
+  assert.equal(search.currency, 'SAR');
+  assert.equal(search.rawRowCount, 3);
+  assert.equal(search.items.length, 3);
+  assert.equal(search.nbHits, 2);
+
+  const suggest = await fetchSuggestions(mockSession, { site: 'egypt-en', query: 'ssd' });
+  assert.equal(suggest.currency, 'EGP');
+  assert.deepEqual(suggest.suggestions, ['ssd 1tb', 'ssd 2tb', 'ssd samsung']);
+
+  const reviews = await fetchReviews(mockSession, {
+    site: 'uae-en',
+    sku: 'N70139107V',
+    ratings: '1,2,3',
+    verifiedOnly: true,
+    withAiSummary: true,
+  });
+  assert.equal(reviews.reviews.length, 1);
+  assert.equal(reviews.reviews[0].commentTranslation, 'Excellent');
+  assert.equal(reviews.reviews[0].isVerifiedPurchase, true);
+  assert.equal(reviews.aiSummary.reviewsSummary, 'Fast and reliable.');
+  const reviewCall = calls.find((c) => c.url.includes('/images-list'));
+  assert.equal(reviewCall.method, 'POST');
+  const reviewBody = JSON.parse(reviewCall.body);
+  assert.equal(reviewBody.sku, 'N70139107V');
+  assert.deepEqual(reviewBody.ratings, [1, 2, 3]);
+  assert.equal(reviewBody.verifiedPurchase, true);
+  assert.equal(reviewBody.sortFilter, 'time');
+  assert.equal(reviewBody.grouped, true);
+
+  const pdp = await fetchPdp(mockSession, { site: 'uae-en', skuOrUrl: 'N70139107V' });
+  assert.equal(pdp.sku, 'N70139107V');
+  assert.equal(pdp.brand, 'Kingston');
+  assert.equal(pdp.specifications['Storage Capacity'], '1 TB');
+  assert.equal(pdp.offers.price, 2100);
+  assert.equal(pdp.offers.validFrom, '2026-12-24T00:00:00Z');
+  assert.equal(pdp.offers.priceValidUntil, '2026-12-24T23:59:59.999Z');
+  assert.equal(pdp.earliestReviewDate, '2026-01-10T00:00:00Z');
+  assert.equal(pdp.otherOffersCount, 4);
+  assert.equal(pdp.carousels.same_brand.length, 1);
+  assert.equal(pdp.carousels.same_brand[0].deal_expires, '2026-12-24T23:59:59Z');
+});
+
+test('Review Focus 4: analytics never double-counts ad-overlapping SKUs in brand/seller/price stats and new winners', () => {
+  const items = [
+    {
+      sku: 'S1', brand: 'Samsung', name: 'S1', price: 200, sale_price: 100, is_sponsored: false,
+      is_express: true, fulfillment_type: 'rocket', rating_value: 4.8, rating_count: 50,
+      bsr_numeric: 10, stock: 3, seller_name: 'NoonExpress', discount_pct: 50,
+    },
+    {
+      sku: 'S1', brand: 'Samsung', name: 'S1 ad duplicate', price: 200, sale_price: 200,
+      is_sponsored: true, rating_value: 4.8, rating_count: 50, bsr_numeric: 10, stock: 5,
+      seller_name: 'AdSeller',
+    },
+    {
+      sku: 'S2', brand: 'Samsung', name: 'S2', price: 50, sale_price: 50, is_sponsored: false,
+      is_express: false, fulfillment_type: 'marketplace', rating_value: 4.2, rating_count: 10,
+      bsr_numeric: 25, stock: 10, seller_name: 'SellerB',
+    },
+    {
+      sku: 'S2', brand: 'Samsung', name: 'S2 duplicate', price: 50, sale_price: 50,
+      is_sponsored: false, is_express: false, fulfillment_type: 'marketplace', rating_value: 4.2,
+      rating_count: 10, bsr_numeric: 25, stock: 10, seller_name: 'SellerB',
+    },
+    {
+      sku: 'S3', brand: 'Apple', name: 'S3', price: 300, sale_price: 250, is_sponsored: false,
+      is_express: false, fulfillment_type: 'marketplace', rating_value: 3.5, rating_count: 5,
+      bsr_numeric: null, stock: 2, seller_name: 'NoonExpress',
+    },
+    {
+      sku: 'S4', brand: 'Apple', name: 'S4 ad', price: 100, sale_price: 100, is_sponsored: true,
+      is_express: false, fulfillment_type: 'express', rating_value: 4.9, rating_count: 100,
+      bsr_numeric: 1, stock: 20, seller_name: 'AdSeller2',
+    },
+  ];
+
+  const withAds = dedupeProducts(items, { excludeAds: false });
+  assert.equal(withAds.rawCount, 6);
+  assert.equal(withAds.adCount, 2);
+  assert.equal(withAds.duplicateCount, 2);
+  assert.equal(withAds.uniqueSkuCount, 4);
+  assert.equal(withAds.items.find((i) => i.sku === 'S1').is_sponsored, false);
+
+  const organicOnly = dedupeProducts(items, { excludeAds: true });
+  assert.equal(organicOnly.items.length, 3);
+  assert.ok(organicOnly.items.every((i) => !i.is_sponsored));
+  assert.equal(organicOnly.duplicateCount, 1);
+
+  const catalog = { site: 'uae-en', currency: 'AED', targetKey: 'data-storage', sourceType: 'category', nbHits: 60, pagesFetched: 1, items };
+  const summary = computeMarketSummary(catalog);
+  assert.equal(summary.rawRowCount, 6);
+  assert.equal(summary.adCount, 2);
+  assert.equal(summary.adSharePct, 33.33);
+  assert.equal(summary.organicUniqueSkuCount, 3);
+  assert.equal(summary.brandShareTop10[0].brand, 'Samsung');
+  assert.equal(summary.brandShareTop10[0].count, 2);
+  assert.equal(summary.brandShareTop10[0].sharePct, 66.67);
+  assert.equal(summary.brandShareTop10[1].brand, 'Apple');
+  assert.equal(summary.brandShareTop10[1].sharePct, 33.33);
+  assert.equal(summary.sellerShareTop10[0].seller_name, 'NoonExpress');
+  assert.equal(summary.sellerShareTop10[0].count, 2);
+  assert.equal(summary.priceQuantiles.count, 3);
+  assert.equal(summary.priceQuantiles.min, 50);
+  assert.equal(summary.priceQuantiles.median, 100);
+  assert.equal(summary.priceQuantiles.max, 250);
+  assert.equal(summary.bsrCoverage.withBsr, 2);
+  assert.equal(summary.bsrCoverage.topRanked[0].sku, 'S1');
+  assert.equal(summary.lowStock.count, 2);
+  assert.equal(summary.ratingStats.avgRating, 4.17);
+
+  const quantiles = computeQuantiles([10, 20, 30, 40]);
+  assert.equal(quantiles.count, 4);
+  assert.equal(quantiles.min, 10);
+  assert.equal(quantiles.median, 25);
+  assert.equal(quantiles.mean, 25);
+  assert.deepEqual(computeQuantiles([]), {
+    count: 0, min: null, p25: null, median: null, p75: null, max: null, mean: null,
+  });
+
+  const winners = findNewWinners(catalog, { limit: 10 });
+  assert.deepEqual(winners.winners.map((w) => w.sku), ['S1', 'S2', 'S3']);
+  assert.ok(winners.winners.every((w) => !w.is_sponsored));
+  const filtered = findNewWinners(catalog, { minRating: 4.5, limit: 10 });
+  assert.deepEqual(filtered.winners.map((w) => w.sku), ['S1']);
+});
+
+// ---------------------------------------------------------------------------
+// Review Focus 5: real node:sqlite SnapshotStore save/list/diff/history/90-day sellers
+// ---------------------------------------------------------------------------
+
+function makeSlim(overrides) {
+  const base = {};
+  for (const col of SLIM_PRODUCT_COLUMNS) base[col] = null;
+  return { ...base, captured_at_utc: '2026-12-01T00:00:00Z', site: 'uae-en', currency: 'AED', ...overrides };
+}
+
+test('Review Focus 5: real node:sqlite SnapshotStore save T1/T2, list, diff, first-seen and 90-day seller history', async () => {
+  const dir = await makeTempDir('sqlite-');
+  const dbPath = path.join(dir, 'snapshots.sqlite');
+  const store = new SnapshotStore(dbPath);
+  assert.equal(store.dbPath, path.resolve(dbPath));
+
+  const t1 = '2026-12-01T00:00:00Z';
+  const t2 = '2026-12-11T00:00:00Z';
+  const t1Items = [
+    makeSlim({
+      captured_at_utc: t1, page: 1, rank_on_page: 1, sku: 'S1', catalog_sku: 'S1', offer_code: 'O1',
+      brand: 'Samsung', name: 'Product One', price: 200, sale_price: 150, best_price: 149,
+      discount_pct: 25, rating_value: 4.5, rating_count: 100, best_seller_rank: '#20',
+      bsr_numeric: 20, bsr_category: 'SSDs', stock: 10, seller_name: 'SellerA',
+      fulfillment_type: 'express', is_express: true, product_url: 'https://www.noon.com/uae-en/x/S1/p/',
+      image_url: 'https://f.nooncdn.com/S1.jpg',
+    }),
+    makeSlim({
+      captured_at_utc: t1, page: 1, rank_on_page: 2, sku: 'S2', catalog_sku: 'S2', offer_code: 'O2',
+      brand: 'Apple', name: 'Product Two', price: 120, sale_price: 100, rating_value: 4.0,
+      rating_count: 10, best_seller_rank: '#50', bsr_numeric: 50, bsr_category: 'SSDs',
+      stock: 5, seller_name: 'SellerB', fulfillment_type: 'marketplace',
+    }),
+    makeSlim({
+      captured_at_utc: t1, page: 1, rank_on_page: 3, sku: 'S3', catalog_sku: 'S3', offer_code: 'O3',
+      brand: 'Sony', name: 'Product Three', price: 80, sale_price: 80, rating_value: 4.1,
+      rating_count: 5, stock: 20, seller_name: 'SellerC',
+    }),
+  ];
+  const save1 = store.saveSnapshot({
+    site: 'uae-en',
+    currency: 'AED',
+    sourceType: 'category',
+    targetKey: 'data-storage',
+    fulfillmentFilter: 'all',
+    params: { pages: 1, newArrivals: '30_days' },
+    nbHits: 60,
+    nbPages: 2,
+    pagesFetched: 1,
+    items: t1Items,
+    capturedAtUtc: t1,
+    earliestReviewMap: { S1: '2026-01-15T00:00:00Z' },
+  });
+  assert.equal(save1.runId, 1);
+  assert.equal(save1.rowCount, 3);
+  assert.equal(save1.uniqueSkuCount, 3);
+  assert.equal(save1.adCount, 0);
+  assert.equal(save1.firstSeenNewCount, 3);
+
+  const t2Items = [
+    makeSlim({
+      captured_at_utc: t2, page: 1, rank_on_page: 1, sku: 'S1', catalog_sku: 'S1', offer_code: 'O1b',
+      brand: 'Samsung', name: 'Product One', price: 200, sale_price: 130, best_price: 129,
+      discount_pct: 35, rating_value: 4.6, rating_count: 130, best_seller_rank: '#8',
+      bsr_numeric: 8, bsr_category: 'SSDs', stock: 3, seller_name: 'SellerD',
+      fulfillment_type: 'express', is_express: true,
+    }),
+    // Ad duplicate for S1 must not override the organic listing in diff/history.
+    makeSlim({
+      captured_at_utc: t2, page: 1, rank_on_page: 2, sku: 'S1', catalog_sku: 'S1', offer_code: 'O1ad',
+      brand: 'Samsung', name: 'Product One Ad', price: 200, sale_price: 130,
+      is_sponsored: true, rating_value: 4.6, rating_count: 130, bsr_numeric: 8,
+      stock: 3, seller_name: 'AdSeller',
+    }),
+    makeSlim({
+      captured_at_utc: t2, page: 1, rank_on_page: 3, sku: 'S2', catalog_sku: 'S2', offer_code: 'O2',
+      brand: 'Apple', name: 'Product Two', price: 110, sale_price: 90, rating_value: 4.0,
+      rating_count: 12, best_seller_rank: '#45', bsr_numeric: 45, bsr_category: 'SSDs',
+      stock: 8, seller_name: 'SellerB', fulfillment_type: 'marketplace',
+    }),
+    makeSlim({
+      captured_at_utc: t2, page: 1, rank_on_page: 4, sku: 'S4', catalog_sku: 'S4', offer_code: 'O4',
+      brand: 'Samsung', name: 'Product Four', price: 500, sale_price: 450, rating_value: 4.2,
+      rating_count: 2, best_seller_rank: '#100', bsr_numeric: 100, bsr_category: 'SSDs',
+      stock: 2, seller_name: 'SellerX',
+    }),
+  ];
+  const save2 = store.saveSnapshot({
+    site: 'uae-en',
+    currency: 'AED',
+    sourceType: 'category',
+    targetKey: 'data-storage',
+    fulfillmentFilter: 'all',
+    params: { pages: 1, newArrivals: '30_days' },
+    nbHits: 65,
+    nbPages: 2,
+    pagesFetched: 1,
+    items: t2Items,
+    capturedAtUtc: t2,
+    earliestReviewMap: { S1: '2026-02-01T00:00:00Z', S4: '2026-11-01T00:00:00Z' },
+  });
+  assert.equal(save2.runId, 2);
+  assert.equal(save2.rowCount, 4);
+  assert.equal(save2.uniqueSkuCount, 3);
+  assert.equal(save2.adCount, 1);
+  assert.equal(save2.firstSeenNewCount, 1);
+
+  const runs = store.listSnapshots({ site: 'uae-en', targetKey: 'data-storage' });
+  assert.equal(runs.length, 2);
+  assert.equal(runs[0].runId, 2);
+  assert.equal(runs[0].captured_at_utc, t2);
+  assert.equal(runs[1].runId, 1);
+
+  const diff = store.diffSnapshots({ site: 'uae-en', targetKey: 'data-storage' });
+  assert.equal(diff.fromRunId, 1);
+  assert.equal(diff.toRunId, 2);
+  assert.deepEqual(diff.newSkus.map((r) => r.sku), ['S4']);
+  assert.deepEqual(diff.droppedSkus.map((r) => r.sku), ['S3']);
+  const priceS1 = diff.priceChanges.find((r) => r.sku === 'S1');
+  assert.equal(priceS1.fromPrice, 150);
+  assert.equal(priceS1.toPrice, 130);
+  assert.equal(priceS1.delta, -20);
+  const priceS2 = diff.priceChanges.find((r) => r.sku === 'S2');
+  assert.equal(priceS2.delta, -10);
+  const bsrS1 = diff.bsrMovers.find((r) => r.sku === 'S1');
+  assert.equal(bsrS1.fromBsr, 20);
+  assert.equal(bsrS1.toBsr, 8);
+  assert.equal(bsrS1.delta, -12);
+  assert.equal(bsrS1.improved, true);
+  const velS1 = diff.ratingVelocity.find((r) => r.sku === 'S1');
+  assert.equal(velS1.deltaCount, 30);
+  assert.equal(velS1.daysBetween, 10);
+  assert.equal(velS1.reviewsPerDay, 3);
+  const velS2 = diff.ratingVelocity.find((r) => r.sku === 'S2');
+  assert.equal(velS2.deltaCount, 2);
+  assert.equal(velS2.reviewsPerDay, 0.2);
+  const stockS1 = diff.stockChanges.find((r) => r.sku === 'S1');
+  assert.equal(stockS1.fromStock, 10);
+  assert.equal(stockS1.toStock, 3);
+  assert.equal(stockS1.deltaStock, -7);
+  assert.equal(diff.stockChanges.find((r) => r.sku === 'S2').deltaStock, 3);
+  const switchS1 = diff.sellerBuyBoxSwitches.find((r) => r.sku === 'S1');
+  assert.equal(switchS1.fromSeller, 'SellerA');
+  assert.equal(switchS1.toSeller, 'SellerD');
+  assert.equal(switchS1.uniqueSellerCount90d, 3);
+  assert.ok(switchS1.sellers90d.includes('SellerA'));
+  assert.ok(switchS1.sellers90d.includes('SellerD'));
+  assert.ok(switchS1.sellers90d.includes('AdSeller'));
+  assert.ok(!diff.sellerBuyBoxSwitches.some((r) => r.sku === 'S2'));
+
+  // Explicit run IDs diff also works.
+  const explicitDiff = store.diffSnapshots({ fromRunId: 1, toRunId: 2 });
+  assert.equal(explicitDiff.summary.newSkuCount, 1);
+
+  const history = store.getSkuHistory({ site: 'uae-en', sku: 'S1', days: 90 });
+  assert.equal(history.snapshotCount, 2);
+  assert.equal(history.snapshots[0].sale_price, 150);
+  assert.equal(history.snapshots[1].sale_price, 130);
+  assert.equal(history.snapshots[1].sellerName, 'SellerD');
+  assert.equal(history.snapshots[1].isSponsored, false);
+  assert.equal(history.firstSeen.firstSeenUtc, t1);
+  assert.equal(history.firstSeen.lastSeenUtc, t2);
+  assert.equal(history.firstSeen.earliestReviewUtc, '2026-01-15T00:00:00Z');
+  assert.equal(history.earliestReviewDate, '2026-01-15T00:00:00Z');
+  assert.equal(history.uniqueSellerCount, 3);
+  assert.ok(history.sellerSightings.some((s) => s.sellerName === 'SellerA' && s.sightingCount === 1));
+  assert.ok(history.sellerSightings.some((s) => s.sellerName === 'SellerD' && s.minPrice === 130));
+  assert.ok(history.sellerSightings.some((s) => s.sellerName === 'AdSeller'));
+
+  store.close();
+  // Reopen proves WAL persistence and idempotent schema creation.
+  const reopened = new SnapshotStore(dbPath);
+  assert.equal(reopened.listSnapshots({ site: 'uae-en' }).length, 2);
+  assert.throws(
+    () => reopened.diffSnapshots({ site: 'uae-en', targetKey: 'missing-target' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.SNAPSHOT_NOT_FOUND,
+  );
+  reopened.close();
+
+  // Default DB path derives from NOON_HOME.
+  const oldHome = process.env.NOON_HOME;
+  process.env.NOON_HOME = dir;
+  try {
+    assert.equal(defaultDbPath(), path.join(dir, 'snapshots.sqlite'));
+  } finally {
+    if (oldHome === undefined) delete process.env.NOON_HOME;
+    else process.env.NOON_HOME = oldHome;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Task 5 exporters: JSON / UTF-8 BOM CSV / ExcelJS XLSX
+// ---------------------------------------------------------------------------
+
+test('exporters: JSON, UTF-8 BOM CSV and styled XLSX with extra sheets', async () => {
+  const dir = await makeTempDir('export-');
+  try {
+    const rows = [
+      { sku: 'N1', name: 'SSD, "Pro"', price: 100, note: 'line1\nline2' },
+      { sku: 'N2', name: 'عربي', price: 200, note: null },
+    ];
+    const jsonPath = path.join(dir, 'out.json');
+    const jsonRes = await exportDataToFile(jsonPath, rows, { format: 'json' });
+    assert.equal(jsonRes.format, 'json');
+    assert.equal(jsonRes.rowCount, 2);
+    assert.equal(JSON.parse(await fs.readFile(jsonPath, 'utf8')).length, 2);
+
+    const csvPath = path.join(dir, 'out.csv');
+    const csvRes = await exportDataToFile(csvPath, rows, { format: 'csv' });
+    assert.equal(csvRes.format, 'csv');
+    const csv = await fs.readFile(csvPath, 'utf8');
+    assert.equal(csv.charCodeAt(0), 0xfeff);
+    assert.ok(csv.includes('sku,name,price,note'));
+    assert.ok(csv.includes('"SSD, ""Pro"""'));
+    assert.ok(csv.includes('"line1\nline2"'));
+    assert.ok(csv.includes('عربي'));
+
+    const xlsxPath = path.join(dir, 'out.xlsx');
+    const xlsxRes = await exportDataToFile(xlsxPath, rows, {
+      format: 'xlsx',
+      sheetName: 'Products',
+      extraSheets: [{ name: 'Summary', rows: [{ metric: 'count', value: 2 }] }],
+    });
+    assert.equal(xlsxRes.format, 'xlsx');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(xlsxPath);
+    assert.deepEqual(wb.worksheets.map((w) => w.name), ['Products', 'Summary']);
+    const sheet = wb.getWorksheet('Products');
+    assert.equal(sheet.rowCount, 3);
+    assert.deepEqual(sheet.getRow(1).values.slice(1), ['sku', 'name', 'price', 'note']);
+    assert.equal(sheet.getRow(2).getCell(1).value, 'N1');
+    assert.equal(sheet.getRow(3).getCell(2).value, 'عربي');
+    assert.equal(sheet.getRow(1).getCell(1).font.bold, true);
+    assert.equal(wb.getWorksheet('Summary').getRow(2).getCell(1).value, 'count');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Task 8 + Task 9: CLI subprocess, MCP stdio JSON-RPC handshake, plugin schema
+// ---------------------------------------------------------------------------
+
+test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdout', async () => {
+  const help = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon.mjs'), '--help']);
+  assert.equal(help.code, 0);
+  const helpEnvelope = JSON.parse(help.stdout);
+  assert.equal(helpEnvelope.ok, true);
+  assert.ok(helpEnvelope.data.usage.includes('noon'));
+  assert.ok(helpEnvelope.data.usage.includes('snapshot'));
+
+  const version = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon.mjs'), '--version']);
+  assert.equal(version.code, 0);
+  const versionEnvelope = JSON.parse(version.stdout);
+  assert.equal(versionEnvelope.ok, true);
+  assert.equal(versionEnvelope.data.version, '1.0.0');
+
+  const dir = await makeTempDir('cli-');
+  const dbPath = path.join(dir, 'cli.sqlite');
+  const store = new SnapshotStore(dbPath);
+  try {
+    store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'data-storage',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 10,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'S1', name: 'CLI SSD', price: 100, sale_price: 90 })],
+      capturedAtUtc: '2026-12-20T00:00:00Z',
+    });
+  } finally {
+    store.close();
+  }
+  const list = await runProcessWithFiles([
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+    'snapshot',
+    'list',
+    '--db',
+    dbPath,
+    '--site',
+    'uae-en',
+    '--limit',
+    '5',
+  ]);
+  assert.equal(list.code, 0, list.stderr);
+  const listEnvelope = JSON.parse(list.stdout);
+  assert.equal(listEnvelope.ok, true);
+  assert.equal(listEnvelope.meta.command, 'snapshot list');
+  assert.equal(listEnvelope.data.snapshots.length, 1);
+  assert.equal(listEnvelope.data.snapshots[0].runId, 1);
+  assert.equal(listEnvelope.data.snapshots[0].targetKey, 'data-storage');
+
+  const missing = await runProcessWithFiles([
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+    'snapshot',
+    'diff',
+    '--db',
+    dbPath,
+    '--site',
+    'uae-en',
+    '--target',
+    'data-storage',
+  ]);
+  assert.equal(missing.code, 1);
+  const missingEnvelope = JSON.parse(missing.stdout);
+  assert.equal(missingEnvelope.ok, false);
+  assert.equal(missingEnvelope.error.code, 'SNAPSHOT_NOT_FOUND');
+});
+
+test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tools/list and tools/call with pure stdout', async () => {
+  const dir = await makeTempDir('mcp-');
+  const dbPath = path.join(dir, 'mcp.sqlite');
+  const store = new SnapshotStore(dbPath);
+  try {
+    store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'data-storage',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 10,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'S1', name: 'MCP SSD', price: 100, sale_price: 90 })],
+      capturedAtUtc: '2026-12-21T00:00:00Z',
+    });
+  } finally {
+    store.close();
+  }
+
+  const requests = [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'toolkit-test', version: '1.0.0' },
+      },
+    },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+    {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'noon_snapshot_list', arguments: { dbPath, site: 'uae-en' } },
+    },
+  ];
+  const stdinText = `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`;
+  const result = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs')], {
+    stdinText,
+    timeoutMs: 20000,
+    env: { NOON_HOME: dir },
+  });
+  assert.equal(result.code, 0, `MCP process failed: ${result.stderr}`);
+
+  const rawLines = result.stdout.split(/\r?\n/).filter((line) => line.trim() !== '');
+  assert.ok(rawLines.length >= 3, `expected at least 3 JSON-RPC frames, got ${rawLines.length}: ${result.stdout}`);
+  const messages = rawLines.map((line, index) => {
+    try {
+      const parsed = JSON.parse(line);
+      assert.equal(parsed.jsonrpc, '2.0');
+      return parsed;
+    } catch (err) {
+      throw new Error(`stdout pollution at line ${index + 1}: ${line.slice(0, 200)} (${err.message})`);
+    }
+  });
+  assert.ok(!result.stdout.includes('console.log'), 'stdout must not contain stray logs');
+  assert.equal(result.stdout.includes('Usage:'), false);
+
+  const byId = new Map(messages.filter((m) => m.id !== undefined).map((m) => [m.id, m]));
+  const init = byId.get(1);
+  assert.ok(init && init.result, 'initialize response missing');
+  assert.ok(init.result.serverInfo.name.includes('noon'));
+
+  const list = byId.get(2);
+  assert.ok(list && list.result, 'tools/list response missing');
+  const toolNames = list.result.tools.map((t) => t.name);
+  for (const required of [
+    'noon_browser_start',
+    'noon_browser_status',
+    'noon_doctor',
+    'noon_categories',
+    'noon_category',
+    'noon_search',
+    'noon_suggest',
+    'noon_pdp',
+    'noon_reviews',
+    'noon_market_summary',
+    'noon_new_winners',
+    'noon_snapshot_save',
+    'noon_snapshot_list',
+    'noon_snapshot_diff',
+    'noon_snapshot_history',
+  ]) {
+    assert.ok(toolNames.includes(required), `MCP tool missing: ${required}`);
+  }
+  assert.ok(toolNames.length >= 15);
+
+  const call = byId.get(3);
+  assert.ok(call && call.result, 'tools/call response missing');
+  assert.ok(Array.isArray(call.result.content) && call.result.content.length === 1);
+  const envelope = JSON.parse(call.result.content[0].text);
+  assert.equal(envelope.ok, true);
+  assert.equal(envelope.data.snapshots.length, 1);
+  assert.equal(envelope.data.snapshots[0].runId, 1);
+  assert.equal(envelope.data.snapshots[0].targetKey, 'data-storage');
+  assert.equal(envelope.meta.command, 'snapshot list');
+});
+
+test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp config, matching skill copies', async () => {
+  const pluginPath = path.join(REPO_ROOT, 'plugin', 'noon-research', 'plugin.json');
+  const plugin = JSON.parse(await fs.readFile(pluginPath, 'utf8'));
+  assert.deepEqual(Object.keys(plugin).sort(), [
+    'description',
+    'displayName',
+    'name',
+    'suggestedPrompts',
+    'version',
+  ]);
+  assert.equal(plugin.name, 'noon-research');
+  assert.equal(plugin.displayName, 'Noon Market Research');
+  assert.equal(plugin.version, '1.0.0');
+  assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
+  assert.ok(Array.isArray(plugin.suggestedPrompts));
+  assert.equal(plugin.suggestedPrompts.length, 3);
+  assert.ok(plugin.suggestedPrompts.every((p) => typeof p === 'string' && p.trim().length > 5));
+
+  const pluginMcp = JSON.parse(
+    await fs.readFile(path.join(REPO_ROOT, 'plugin', 'noon-research', 'mcp_config.json'), 'utf8'),
+  );
+  assert.ok(pluginMcp.mcpServers);
+  assert.deepEqual(Object.keys(pluginMcp.mcpServers), ['noon-research']);
+  assert.equal(pluginMcp.mcpServers['noon-research'].command, 'noon-mcp');
+  assert.ok(Array.isArray(pluginMcp.mcpServers['noon-research'].args));
+
+  const examplesMcp = JSON.parse(
+    await fs.readFile(path.join(REPO_ROOT, 'examples', 'mcp_config.json'), 'utf8'),
+  );
+  assert.ok(examplesMcp.mcpServers['noon-research']);
+  assert.ok(examplesMcp.mcpServers['noon-research'].command);
+
+  const rootSkill = await fs.readFile(
+    path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const pluginSkill = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  assert.equal(pluginSkill, rootSkill);
+  assert.ok(rootSkill.includes('noon browser start'));
+  assert.ok(rootSkill.includes('WAF_OR_CAPTCHA_BLOCKED'));
+  assert.ok(rootSkill.includes('uae-en'));
+  assert.ok(rootSkill.includes('saudi-en'));
+  assert.ok(rootSkill.includes('egypt-en'));
+
+  const rules = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+    'utf8',
+  );
+  assert.ok(rules.includes('9333'));
+  assert.ok(rules.includes('WAF_OR_CAPTCHA_BLOCKED'));
+});
+
+test('zero console.log guard: cdp-client and src/core contain no console.log calls', async () => {
+  const files = [
+    path.join(REPO_ROOT, 'src', 'cdp-client.mjs'),
+    ...(await fs.readdir(path.join(REPO_ROOT, 'src', 'core'))).map((name) =>
+      path.join(REPO_ROOT, 'src', 'core', name),
+    ),
+  ];
+  for (const file of files) {
+    if (!file.endsWith('.mjs')) continue;
+    const text = await fs.readFile(file, 'utf8');
+    assert.ok(!/console\.log\s*\(/.test(text), `console.log found in ${path.relative(REPO_ROOT, file)}`);
+  }
+  const mcpText = await fs.readFile(path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs'), 'utf8');
+  assert.ok(!/console\.log\s*\(/.test(mcpText), 'console.log found in bin/noon-mcp.mjs');
+});

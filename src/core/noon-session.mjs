@@ -1,0 +1,677 @@
+// Multi-site Noon CDP session: FIFO serialization, >=1500ms throttle, automatic
+// per-site navigation/header caching, same-origin fetch, and page snapshot capture.
+// All diagnostics go to stderr (or injected logger); NEVER console.log.
+
+import { CdpClient } from '../cdp-client.mjs';
+import { resolveOrLaunchCdp, DEFAULT_ISOLATED_PORT } from './browser-manager.mjs';
+import { resolveSite } from './site-registry.mjs';
+import { ERROR_CODES, NoonToolError } from './errors.mjs';
+import { sanitizeJson, sanitizeHeaders, isSensitiveHeader } from '../sanitize.mjs';
+import { detectBlockSignal, buildInPageFetchScript } from '../audit-noon.mjs';
+
+const SITE_HEADER_WHITELIST = new Set([
+  'x-ecom-zonecode',
+  'x-rocket-zonecode',
+  'x-rocket-enabled',
+  'x-locale',
+  'x-mp-country',
+  'x-cms',
+  'x-content',
+  'x-platform',
+]);
+
+const BLOCKED_STATUSES = new Set([403, 407, 429, 503]);
+const BODY_CANDIDATE_RE = /\/_vs\/|\/_svc\/|\/api\/|\/pdp\/|\/catalog\//i;
+const CORE_BLOCK_CHECK_RE = /\/(?:mp-customer-catalog-api|mp-customer-discovery-api|mp-trust-api)\//i;
+const STRICT_PAGE_BLOCK_RE =
+  /verify you are a? ?human|access denied|attention required|px-captcha|cf-chl|are you a robot|enable javascript and cookies|request unsuccessful|security check/i;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isNoonUrl(url) {
+  try {
+    const parsed = new URL(url);
+    return /(^|\.)noon\.com$/i.test(parsed.hostname) && /^https?:$/.test(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+function safeReplayHeaders(headers) {
+  const out = {};
+  if (!headers || typeof headers !== 'object') return out;
+  const sanitized = sanitizeHeaders(headers);
+  for (const [name, value] of Object.entries(sanitized)) {
+    if (isSensitiveHeader(name) || value === '[REDACTED]' || value === '') continue;
+    const lower = name.toLowerCase();
+    if (lower === 'cookie' || lower === 'authorization' || lower === 'origin' || lower === 'referer') continue;
+    if (lower.startsWith('sec-') || lower.startsWith(':')) continue;
+    out[lower] = value;
+  }
+  return out;
+}
+
+const PAGE_SNAPSHOT_EXPRESSION = `(() => {
+  const out = {
+    url: location.href,
+    title: document.title || null,
+    ldJson: [],
+    otherOffersCount: null,
+    otherOffersText: null,
+    bodySnippet: '',
+    coarseCity: null,
+    loggedInGuess: null
+  };
+  try {
+    const scripts = document.querySelectorAll('script[type="application/ld+json"]');
+    for (const s of scripts) {
+      if (!s.textContent) continue;
+      try { out.ldJson.push(JSON.parse(s.textContent)); } catch (e) {}
+      if (out.ldJson.length >= 20) break;
+    }
+  } catch (e) {}
+  try {
+    const text = document.body ? (document.body.innerText || '') : '';
+    out.bodySnippet = text.slice(0, 12000);
+    const offerMatch = text.match(/(\\d+)\\s+(?:other\\s+)?(?:offers?|sellers?)/i);
+    if (offerMatch) {
+      out.otherOffersCount = Number.parseInt(offerMatch[1], 10);
+      out.otherOffersText = offerMatch[0];
+    } else {
+      const el = document.querySelector('[data-qa*="offer"], [data-qa*="seller"], [class*="offer"], [class*="seller"]');
+      if (el) {
+        const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+        out.otherOffersText = t.slice(0, 200) || null;
+        const m = t.match(/(\\d+)/);
+        if (m) out.otherOffersCount = Number.parseInt(m[1], 10);
+      }
+    }
+  } catch (e) {}
+  try {
+    const cities = ['Abu Dhabi','Dubai','Sharjah','Ajman','Ras Al Khaimah','Fujairah','Umm Al Quwain','Riyadh','Jeddah','Dammam','Mecca','Medina','Cairo','Alexandria','Giza'];
+    const headerText = Array.from(document.querySelectorAll('header, [role="banner"]')).map((el) => el.innerText || '').join(' ').slice(0, 4000);
+    for (const city of cities) {
+      if (new RegExp('\\\\b' + city.replace(/[.*+?^\${}()|[\\]\\\\]/g, '\\\\$&') + '\\\\b').test(headerText + ' ' + document.body.innerText.slice(0, 6000))) {
+        out.coarseCity = city;
+        break;
+      }
+    }
+    const hasSignIn = /\\b(sign\\s*in|login|log\\s*in)\\b/i.test(headerText);
+    const hasSignOut = /\\b(sign\\s*out|logout|my\\s*account|my\\s*orders)\\b/i.test(headerText);
+    if (hasSignOut) out.loggedInGuess = true;
+    else if (hasSignIn) out.loggedInGuess = false;
+  } catch (e) {}
+  return out;
+})()`;
+
+export class NoonSession {
+  constructor({ cdpOptions = {}, minIntervalMs, persistentTab = false, clientFactory, logger } = {}) {
+    this.cdpOptions = cdpOptions || {};
+    const rawInterval = Number(minIntervalMs ?? process.env.NOON_MIN_INTERVAL_MS ?? 1800);
+    const interval = Number.isFinite(rawInterval) ? rawInterval : 1800;
+    this.minIntervalMs = Math.max(1500, interval);
+    this.persistentTab = Boolean(persistentTab);
+    this.clientFactory = typeof clientFactory === 'function' ? clientFactory : null;
+    this.logger = typeof logger === 'function' ? logger : (...args) => console.error(...args);
+    this.client = null;
+    this.targetId = null;
+    this.sessionId = null;
+    this.connected = false;
+    this.currentSite = null;
+    this.siteContexts = new Map();
+    this.lastRequestAt = 0;
+    this.lockTail = Promise.resolve();
+    this.persistentListeners = [];
+    this.pendingHeaderCapture = null;
+    this.pageCapture = null;
+    this.closed = false;
+  }
+
+  #runExclusive(fn) {
+    const previous = this.lockTail;
+    let release;
+    this.lockTail = new Promise((resolve) => {
+      release = resolve;
+    });
+    return (async () => {
+      await previous;
+      try {
+        return await fn();
+      } finally {
+        release();
+      }
+    })();
+  }
+
+  async connect() {
+    if (this.connected && this.client) return;
+    let resolved;
+    try {
+      resolved = await resolveOrLaunchCdp(this.cdpOptions);
+    } catch (err) {
+      throw err;
+    }
+    let client;
+    if (this.clientFactory) {
+      client = await this.clientFactory({
+        ...this.cdpOptions,
+        wsUrl: resolved.wsUrl,
+        port: resolved.port,
+        source: resolved.source,
+      });
+    } else {
+      client = new CdpClient();
+    }
+    if (!client) {
+      throw new NoonToolError(ERROR_CODES.CHROME_NOT_READY, 'CDP client factory returned no client.');
+    }
+    if (typeof client.connect === 'function' && !client.connected) {
+      await client.connect(resolved.wsUrl, {
+        handshakeTimeoutMs: this.cdpOptions.handshakeTimeoutMs ?? 15000,
+        logger: this.logger,
+      });
+    }
+    this.client = client;
+    this.resolvedCdp = resolved;
+
+    const tab = await client.openWorkingTab('about:blank');
+    this.targetId = tab.targetId;
+    this.sessionId = tab.sessionId;
+
+    const onRequest = (params, sid) => {
+      if (sid && this.sessionId && sid !== this.sessionId) return;
+      const url = params?.request?.url || '';
+      if (this.pendingHeaderCapture && isNoonUrl(url) && /\/_vs\//i.test(url)) {
+        const headers = params.request.headers || {};
+        for (const [name, value] of Object.entries(headers)) {
+          const lower = name.toLowerCase();
+          if (!SITE_HEADER_WHITELIST.has(lower)) continue;
+          if (isSensitiveHeader(name)) continue;
+          if (value !== undefined && value !== null && value !== '') {
+            this.pendingHeaderCapture.headers[lower] = String(value);
+          }
+        }
+      }
+      if (this.pageCapture) {
+        this.pageCapture.requests.set(params.requestId, {
+          url,
+          method: params.request?.method || 'GET',
+          headers: params.request?.headers || {},
+        });
+      }
+    };
+
+    const onResponse = (params, sid) => {
+      if (sid && this.sessionId && sid !== this.sessionId) return;
+      if (!this.pageCapture) return;
+      const response = params.response || {};
+      const url = response.url || this.pageCapture.requests.get(params.requestId)?.url || '';
+      const entry = {
+        requestId: params.requestId,
+        url,
+        status: Number(response.status || 0),
+        mimeType: response.mimeType || '',
+      };
+      this.pageCapture.responses.set(params.requestId, entry);
+      const isMainDoc = params.type === 'Document';
+      if (isNoonUrl(url) && BLOCKED_STATUSES.has(entry.status) && (isMainDoc || CORE_BLOCK_CHECK_RE.test(url))) {
+        this.pageCapture.blocked = this.pageCapture.blocked || {
+          status: entry.status,
+          url,
+          reason: `http_${entry.status}`,
+        };
+      }
+      if (BODY_CANDIDATE_RE.test(url) && sameOriginNoon(url)) {
+        this.pageCapture.candidates.add(params.requestId);
+      }
+    };
+
+    const onFinished = (params, sid) => {
+      if (sid && this.sessionId && sid !== this.sessionId) return;
+      if (!this.pageCapture) return;
+      const requestId = params.requestId;
+      if (!this.pageCapture.candidates.has(requestId)) return;
+      const meta = this.pageCapture.responses.get(requestId);
+      if (!meta) return;
+      if (this.pageCapture.bodyRequested.has(requestId)) return;
+      this.pageCapture.bodyRequested.add(requestId);
+      const clientRef = this.client;
+      const promise = (async () => {
+        try {
+          const result = await clientRef.send('Network.getResponseBody', { requestId }, this.sessionId);
+          const text = result.base64Encoded
+            ? Buffer.from(result.body || '', 'base64').toString('utf8')
+            : result.body || '';
+          let parsed = null;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            parsed = null;
+          }
+          if (parsed !== null) {
+            this.pageCapture.bodies.push({
+              url: meta.url,
+              status: meta.status,
+              data: sanitizeJson(parsed),
+            });
+          }
+        } catch {
+          // Best-effort passive capture: a body may be evicted by Chrome.
+        }
+      })();
+      this.pageCapture.pendingBodies.add(promise);
+      promise.finally(() => this.pageCapture?.pendingBodies.delete(promise));
+    };
+
+    this.persistentListeners = [
+      client.on('Network.requestWillBeSent', onRequest),
+      client.on('Network.responseReceived', onResponse),
+      client.on('Network.loadingFinished', onFinished),
+    ];
+    await client.send(
+      'Network.enable',
+      { maxTotalBufferSize: 52428800, maxResourceBufferSize: 10485760 },
+      this.sessionId,
+    );
+    await client.send('Page.enable', {}, this.sessionId);
+    await client.send('Runtime.enable', {}, this.sessionId);
+    this.connected = true;
+  }
+
+  async #ensureConnected() {
+    if (!this.connected || !this.client) {
+      await this.connect();
+    }
+  }
+
+  async #evaluate(expression, { awaitPromise = false } = {}) {
+    const result = await this.client.send(
+      'Runtime.evaluate',
+      {
+        expression,
+        awaitPromise,
+        returnByValue: true,
+        userGesture: false,
+      },
+      this.sessionId,
+    );
+    if (result?.exceptionDetails) {
+      const description =
+        result.exceptionDetails.exception?.description ||
+        result.exceptionDetails.text ||
+        'Runtime.evaluate exception';
+      throw new Error(description);
+    }
+    return result?.result ? result.result.value : undefined;
+  }
+
+  async #navigateLocked(url, { loadTimeoutMs = this.cdpOptions.navigationTimeoutMs ?? 9000, settleMs = this.cdpOptions.navigationSettleMs ?? 600 } = {}) {
+    await this.#ensureConnected();
+    let loadResolve;
+    const loadPromise = new Promise((resolve) => {
+      loadResolve = resolve;
+    });
+    const off = this.client.on('Page.loadEventFired', (_params, sid) => {
+      if (sid && this.sessionId && sid !== this.sessionId) return;
+      loadResolve();
+    });
+    let timer;
+    try {
+      await this.client.send('Page.navigate', { url }, this.sessionId);
+      await Promise.race([
+        loadPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, loadTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      off();
+    }
+    if (settleMs > 0) await sleep(settleMs);
+  }
+
+  async #ensureSiteContextLocked(siteKey) {
+    const site = resolveSite(siteKey);
+    const existing = this.siteContexts.get(site.site);
+    if (this.currentSite === site.site && existing) {
+      return existing;
+    }
+    await this.#ensureConnected();
+    const capture = { headers: {} };
+    this.pendingHeaderCapture = capture;
+    const url = `https://www.noon.com/${site.urlPrefix}/`;
+    try {
+      await this.#navigateLocked(url);
+    } catch (err) {
+      throw new NoonToolError(
+        ERROR_CODES.SITE_SWITCH_FAILED,
+        `Failed to switch working tab to ${url}: ${err.message}`,
+        'Run "noon browser start" and check the isolated Chrome window can reach noon.com.',
+        { site: site.site, url },
+      );
+    } finally {
+      if (this.pendingHeaderCapture === capture) this.pendingHeaderCapture = null;
+    }
+
+    const cachedHeaders = {};
+    for (const [name, value] of Object.entries(capture.headers)) {
+      if (SITE_HEADER_WHITELIST.has(name.toLowerCase()) && !isSensitiveHeader(name)) {
+        cachedHeaders[name.toLowerCase()] = value;
+      }
+    }
+    if (!cachedHeaders['x-locale']) cachedHeaders['x-locale'] = site.locale;
+    if (!cachedHeaders['x-mp-country']) cachedHeaders['x-mp-country'] = site.country;
+    if (!cachedHeaders['x-platform']) cachedHeaders['x-platform'] = 'web';
+
+    let domInfo = null;
+    try {
+      const value = await this.#evaluate(
+        `(() => {
+          const lang = document.documentElement ? document.documentElement.lang : null;
+          const headerText = Array.from(document.querySelectorAll('header, [role="banner"]')).map((el) => el.innerText || '').join(' ').slice(0, 4000);
+          const hasSignIn = /\\b(sign\\s*in|login|log\\s*in)\\b/i.test(headerText);
+          const hasSignOut = /\\b(sign\\s*out|logout|my\\s*account|my\\s*orders)\\b/i.test(headerText);
+          const text = document.body ? document.body.innerText.slice(0, 6000) : '';
+          const cities = ['Abu Dhabi','Dubai','Sharjah','Ajman','Ras Al Khaimah','Fujairah','Umm Al Quwain','Riyadh','Jeddah','Dammam','Mecca','Medina','Cairo','Alexandria','Giza'];
+          let coarseCity = null;
+          for (const c of cities) { if (text.includes(c)) { coarseCity = c; break; } }
+          return { lang, hasSignIn, hasSignOut, coarseCity };
+        })()`,
+      );
+      if (value && typeof value === 'object') domInfo = value;
+    } catch {
+      domInfo = null;
+    }
+
+    const context = {
+      site: site.site,
+      currency: site.currency,
+      locale: site.locale,
+      country: site.country,
+      cachedHeaders,
+      coarseCity: domInfo?.coarseCity || site.defaultCity,
+      loggedInGuess: domInfo ? (domInfo.hasSignOut ? true : domInfo.hasSignIn ? false : null) : null,
+    };
+    this.siteContexts.set(site.site, context);
+    this.currentSite = site.site;
+    return context;
+  }
+
+  async ensureSiteContext(siteKey) {
+    return this.#runExclusive(() => this.#ensureSiteContextLocked(siteKey));
+  }
+
+  async #throttleLocked() {
+    const now = Date.now();
+    const waitMs = Math.max(0, this.minIntervalMs - (now - this.lastRequestAt));
+    if (waitMs > 0) await sleep(waitMs);
+    this.lastRequestAt = Date.now();
+  }
+
+  async fetchApiJson({ site, url, method = 'GET', headers = {}, body = null }) {
+    return this.#runExclusive(async () => {
+      const siteConfig = resolveSite(site);
+      if (!isNoonUrl(url)) {
+        throw new NoonToolError(
+          ERROR_CODES.INVALID_ARGS,
+          `Refusing to fetch non-Noon URL: ${url}`,
+          'Only same-origin https://www.noon.com endpoints are supported.',
+        );
+      }
+      const context = await this.#ensureSiteContextLocked(siteConfig.site);
+      await this.#throttleLocked();
+
+      const mergedHeaders = {
+        ...context.cachedHeaders,
+        ...safeReplayHeaders(headers),
+      };
+      const upperMethod = String(method || 'GET').toUpperCase();
+      const hasBody = body !== null && body !== undefined && body !== '';
+      if (hasBody && !Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+        mergedHeaders['content-type'] = 'application/json';
+      }
+      const script = buildInPageFetchScript({
+        url,
+        method: upperMethod,
+        headers: mergedHeaders,
+        body: hasBody ? (typeof body === 'string' ? body : JSON.stringify(body)) : null,
+      });
+      let value;
+      try {
+        value = await this.#evaluate(script, { awaitPromise: true });
+      } catch (err) {
+        // First cold load on a fresh Chrome profile can trigger one client-side Noon locale redirect
+        // right after Page.loadEventFired, destroying the execution context once (not a WAF block).
+        if (/Inspected target navigated|Execution context was destroyed/i.test(err?.message || '')) {
+          await sleep(1500);
+          try {
+            value = await this.#evaluate(script, { awaitPromise: true });
+          } catch (retryErr) {
+            throw new NoonToolError(
+              ERROR_CODES.UPSTREAM_HTTP_ERROR,
+              `In-page fetch failed for ${url}: ${retryErr.message}`,
+              null,
+              { url },
+            );
+          }
+        } else {
+          throw new NoonToolError(
+            ERROR_CODES.UPSTREAM_HTTP_ERROR,
+            `In-page fetch failed for ${url}: ${err.message}`,
+            null,
+            { url },
+          );
+        }
+      }
+      if (!value || typeof value !== 'object') {
+        throw new NoonToolError(ERROR_CODES.UPSTREAM_HTTP_ERROR, `In-page fetch returned no result for ${url}.`);
+      }
+      const status = Number(value.status || 0);
+      const contentType = String(value.contentType || '');
+      const text = typeof value.text === 'string' ? value.text : '';
+      const blockCheck = detectBlockSignal({
+        status,
+        contentType,
+        bodySnippet: text.slice(0, 4000),
+        error: value.error || null,
+      });
+      if (blockCheck.blocked) {
+        throw new NoonToolError(
+          ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+          `Noon returned a WAF/CAPTCHA/block signal for ${url} (${blockCheck.reason}). Stopping immediately.`,
+          'Open the isolated Chrome window (noon browser start), complete any human verification manually, then retry later. Do not retry in a loop or attempt to bypass.',
+          { url, status, reason: blockCheck.reason },
+        );
+      }
+      if (status < 200 || status >= 300) {
+        throw new NoonToolError(
+          ERROR_CODES.UPSTREAM_HTTP_ERROR,
+          `Noon API responded HTTP ${status} for ${url}.`,
+          null,
+          { url, status, contentType, snippet: text.slice(0, 300) },
+        );
+      }
+      let parsed;
+      if (!text.trim()) {
+        parsed = null;
+      } else {
+        try {
+          parsed = JSON.parse(text);
+        } catch {
+          throw new NoonToolError(
+            ERROR_CODES.UPSTREAM_HTTP_ERROR,
+            `Noon API did not return valid JSON for ${url}.`,
+            null,
+            { url, status, contentType, snippet: text.slice(0, 300) },
+          );
+        }
+      }
+      return {
+        status,
+        contentType,
+        elapsedMs: Number(value.elapsedMs || 0),
+        data: parsed === null ? null : sanitizeJson(parsed),
+        siteContext: {
+          site: context.site,
+          currency: context.currency,
+          locale: context.locale,
+          country: context.country,
+          coarseCity: context.coarseCity,
+          loggedInGuess: context.loggedInGuess,
+          cachedHeaders: { ...context.cachedHeaders },
+        },
+      };
+    });
+  }
+
+  async loadPageSnapshot({ site, url, waitMs = 2200 } = {}) {
+    return this.#runExclusive(async () => {
+      const siteConfig = resolveSite(site);
+      if (!isNoonUrl(url)) {
+        throw new NoonToolError(ERROR_CODES.INVALID_ARGS, `Refusing to load non-Noon URL: ${url}`);
+      }
+      await this.#ensureSiteContextLocked(siteConfig.site);
+      await this.#throttleLocked();
+      const capture = {
+        requests: new Map(),
+        responses: new Map(),
+        candidates: new Set(),
+        bodyRequested: new Set(),
+        bodies: [],
+        pendingBodies: new Set(),
+        blocked: null,
+      };
+      this.pageCapture = capture;
+
+      const offFailed = this.client.on('Network.loadingFailed', () => {});
+      try {
+        let loadResolve;
+        const loadPromise = new Promise((resolve) => {
+          loadResolve = resolve;
+        });
+        const offLoad = this.client.on('Page.loadEventFired', (_params, sid) => {
+          if (sid && this.sessionId && sid !== this.sessionId) return;
+          loadResolve();
+        });
+        let timer;
+        try {
+          await this.client.send('Page.navigate', { url }, this.sessionId);
+          await Promise.race([
+            loadPromise,
+            new Promise((resolve) => {
+              timer = setTimeout(resolve, this.cdpOptions.navigationTimeoutMs ?? 12000);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+          offLoad();
+        }
+        if (waitMs > 0) await sleep(waitMs);
+        for (let i = 0; i < 3 && capture.pendingBodies.size > 0; i += 1) {
+          await Promise.allSettled(Array.from(capture.pendingBodies));
+        }
+        if (capture.blocked) {
+          throw new NoonToolError(
+            ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+            `Noon blocked page load for ${url} (${capture.blocked.reason}). Stopping immediately.`,
+            'Open the isolated Chrome window (noon browser start) and complete any human verification manually. Do not retry in a loop or bypass.',
+            capture.blocked,
+          );
+        }
+
+        let pageInfo = null;
+        try {
+          pageInfo = await this.#evaluate(PAGE_SNAPSHOT_EXPRESSION);
+        } catch {
+          pageInfo = null;
+        }
+        const snapshot = pageInfo && typeof pageInfo === 'object' ? pageInfo : {};
+        const bodySnippet = String(snapshot.bodySnippet || '');
+        const ldJsonList = Array.isArray(snapshot.ldJson) ? snapshot.ldJson : [];
+        const hasValidNoonStructure = ldJsonList.length > 0 || bodySnippet.length > 3000;
+        const strictMatch = bodySnippet.slice(0, 4000).match(STRICT_PAGE_BLOCK_RE);
+        if (!hasValidNoonStructure && strictMatch) {
+          throw new NoonToolError(
+            ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+            `Noon returned a CAPTCHA/WAF challenge page for ${url} (challenge:${strictMatch[0].toLowerCase()}). Stopping immediately.`,
+            'Open the isolated Chrome window (noon browser start) and complete any human verification manually.',
+            { url, reason: `challenge:${strictMatch[0].toLowerCase()}` },
+          );
+        }
+        return {
+          url: snapshot.url || url,
+          title: snapshot.title || null,
+          ldJson: sanitizeJson(Array.isArray(snapshot.ldJson) ? snapshot.ldJson : []),
+          otherOffersCount:
+            snapshot.otherOffersCount !== null && snapshot.otherOffersCount !== undefined
+              ? Number(snapshot.otherOffersCount)
+              : null,
+          otherOffersText: snapshot.otherOffersText || null,
+          coarseCity: snapshot.coarseCity || null,
+          loggedInGuess:
+            snapshot.loggedInGuess === true ? true : snapshot.loggedInGuess === false ? false : null,
+          capturedNetworkJson: sanitizeJson(capture.bodies),
+        };
+      } finally {
+        offFailed();
+        if (this.pageCapture === capture) this.pageCapture = null;
+      }
+    });
+  }
+
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      for (const off of this.persistentListeners) {
+        try {
+          if (typeof off === 'function') off();
+        } catch {
+          // ignore
+        }
+      }
+      this.persistentListeners = [];
+      if (this.client && this.targetId) {
+        try {
+          if (typeof this.client.closeWorkingTab === 'function') {
+            await this.client.closeWorkingTab(this.targetId);
+          } else if (typeof this.client.send === 'function') {
+            await this.client.send('Target.closeTarget', { targetId: this.targetId });
+          }
+        } catch {
+          // working tab may already be gone
+        }
+      }
+      if (this.client && typeof this.client.close === 'function') {
+        try {
+          await this.client.close();
+        } catch {
+          // ignore
+        }
+      }
+    } finally {
+      this.client = null;
+      this.targetId = null;
+      this.sessionId = null;
+      this.connected = false;
+      this.currentSite = null;
+      this.siteContexts.clear();
+    }
+  }
+}
+
+function sameOriginNoon(url) {
+  try {
+    const parsed = new URL(url);
+    return /(^|\.)noon\.com$/i.test(parsed.hostname) && /^https?:$/.test(parsed.protocol);
+  } catch {
+    return false;
+  }
+}
+
+export { DEFAULT_ISOLATED_PORT };
