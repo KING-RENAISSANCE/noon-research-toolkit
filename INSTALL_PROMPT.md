@@ -1,0 +1,39 @@
+# 给 AI Agent 的一键安装提示词
+
+将下方代码块完整复制发给任意支持终端或 MCP 的 AI Agent（如 WorkBuddy、Antigravity、Claude Code、Codex、Cursor、OpenClaw 等），即可自动完成克隆、依赖安装、单元测试、客户端精准接入与隔离 Chrome 活体自检。
+
+````markdown
+请帮我在这台电脑上安装并配置 `noon-research-toolkit`（Noon 阿联酋/沙特/埃及多站电商调研 CLI + MCP + Skill 工具包），Git 仓库地址：https://github.com/KING-RENAISSANCE/noon-research-toolkit.git
+
+请严格按以下步骤执行并逐项验证：
+
+1. **检查运行环境（注意多版本 Node）**
+   - 检查默认 `node -v`，以及系统常见路径（如 Windows `C:\Program Files\nodejs\node.exe`）是否存在更高版本的 Node；要求 Node.js `>= 22.5.0`（推荐优先使用 Node 24 LTS 的绝对路径，可避免 Node 22 下 `node:sqlite` 的 `ExperimentalWarning`）。若版本不足请先提示我升级。
+   - 检查本机是否已安装 Google Chrome。
+
+2. **拉取仓库、安装依赖、跑单测并注册命令**
+   - `git clone https://github.com/KING-RENAISSANCE/noon-research-toolkit.git` 到合适目录（如 `~/noon-research-toolkit`）并进入目录（若目录已存在则 `git pull` 更新到最新）。
+   - 执行 `npm install`（沿用本机现有网络环境，无需额外配置代理）。
+   - 执行 `npm test`，确认全部离线单元测试通过（应为 36/36 pass）。
+   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON。
+
+3. **仅针对本机实际已安装的 Agent 客户端接入 Skill / MCP（未安装的客户端一律跳过，严禁为不存在的软件创建配置目录！）**
+   - **先探测**：只检查以下目录是否已存在，不存在则跳过并说明“未安装，已跳过”：
+     - **WorkBuddy**（若 `~/.workbuddy` 存在）：
+       1. 将 `.agents/skills/noon-research/SKILL.md` 复制到 `~/.workbuddy/skills/noon-research/SKILL.md`（同步保留 `~/.agents/skills/noon-research/SKILL.md`）。
+       2. 将 `noon-research` 合并写入 `~/.workbuddy/mcp.json`（保留我已有的其他 MCP），`command` 优先填本机 Node 24 绝对路径、`args` 填 `["<仓库绝对路径>/bin/noon-mcp.mjs"]`、`env` 填 `{"NOON_HOME": "<用户目录>/.noon-cli"}`。
+       3. 明确提醒我：**完全退出并重启 WorkBuddy**，然后在主界面 **「MCP 服务管理」→「我的 MCP」** 找到 `noon-research` 点击 **「信任」** 完成首次授权。
+     - **Antigravity**（仅当 `~/.gemini/config` 已存在且我确实安装了 Antigravity 时才执行）：将 `plugin/noon-research/` 复制到 `~/.gemini/config/plugins/noon-research/`（不要手改 `config.json`），否则直接跳过、不要创建 `~/.gemini` 目录。
+     - **Claude Code / Codex / OpenClaw**（仅当对应配置目录已存在时）：将 `.agents/skills/noon-research/` 同步到对应全局 skills 目录。
+     - **Cursor / Claude Desktop**（仅当对应配置文件已存在时）：参考 `examples/mcp_config.json` 合并 `noon-research`，保留原有配置并提醒我重启客户端生效。
+
+4. **启动专用隔离 Chrome 并完成连通自检**
+   - 执行 `noon browser start --start-url https://www.noon.com/uae-en/` 启动独立隔离配置（`~/.noon-cli/chrome-profile`、端口 `9333`）的专用 Chrome 窗口（不要用 `--attach-default` 连主浏览器，不要读取主浏览器 Cookie）。
+   - 依次执行只读自检命令确认链路打通：
+     - `noon doctor --site uae-en`
+     - `noon suggest ssd --site uae-en`
+   - 若冷启动偶发 `NETWORK_ERROR`（`status: 0`）可等待 2 秒重跑一次；若遇到真风控 `WAF_OR_CAPTCHA_BLOCKED`（403/429/验证码），立即停止并如实报告，不要重试或尝试绕过。
+
+5. **验收回报**
+   用简洁清单汇报：仓库路径与最新 commit、所用 Node 版本与路径、`npm test` 结果、**仅已安装客户端**的接入状态与后续动作（如是否需要重启并点信任）、隔离 Chrome 9333 状态，以及 3 条常用调研示例命令（`market-summary`、`new-winners`、`snapshot save/diff`）。
+````
