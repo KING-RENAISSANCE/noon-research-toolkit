@@ -250,24 +250,668 @@ function extractDeliveryEta(hit) {
   return stripHtml(raw);
 }
 
+function decodeHtmlEntities(text) {
+  if (typeof text !== 'string') return text;
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    });
+}
+
+function cleanDeliveryText(value) {
+  if (typeof value !== 'string') return null;
+  const cleaned = decodeHtmlEntities(value.replace(/<[^>]*>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned || null;
+}
+
+function extractRawDeliveryValue(source) {
+  if (typeof source === 'string') return source;
+  if (!isPlainObject(source)) return null;
+  const candidates = [
+    source.estimated_delivery_date,
+    source.estimatedDeliveryDate,
+    source.delivery_eta_text,
+    source.delivery_eta,
+    source.deliveryEta,
+    source.estimated_delivery,
+    source.estimatedDelivery,
+    source.delivery_date,
+    source.deliveryDate,
+    source.rocket?.estimation_text,
+    source.delivery?.eta,
+    source.delivery?.text,
+    source.eta,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate;
+  }
+  return null;
+}
+
+const MONTH_NAME_MAP = Object.freeze({
+  jan: 1,
+  january: 1,
+  feb: 2,
+  february: 2,
+  mar: 3,
+  march: 3,
+  apr: 4,
+  april: 4,
+  may: 5,
+  jun: 6,
+  june: 6,
+  jul: 7,
+  july: 7,
+  aug: 8,
+  august: 8,
+  sep: 9,
+  sept: 9,
+  september: 9,
+  oct: 10,
+  october: 10,
+  nov: 11,
+  november: 11,
+  dec: 12,
+  december: 12,
+});
+
+const WEEKDAY_INDEX_MAP = Object.freeze({
+  sunday: 0,
+  sun: 0,
+  monday: 1,
+  mon: 1,
+  tuesday: 2,
+  tue: 2,
+  tues: 2,
+  wednesday: 3,
+  wed: 3,
+  thursday: 4,
+  thu: 4,
+  thur: 4,
+  thurs: 4,
+  friday: 5,
+  fri: 5,
+  saturday: 6,
+  sat: 6,
+});
+
+function resolveReferenceDate(reference) {
+  let candidate = reference;
+  if (reference instanceof Date) {
+    candidate = reference;
+  } else if (isPlainObject(reference)) {
+    candidate =
+      reference.now ??
+      reference.referenceDate ??
+      reference.baseDate ??
+      reference.date ??
+      new Date();
+  }
+  if (candidate === undefined || candidate === null) candidate = new Date();
+  const date = candidate instanceof Date ? candidate : new Date(candidate);
+  if (Number.isNaN(date.getTime())) return new Date();
+  return date;
+}
+
+function utcDateOnlyIso(date) {
+  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate()))
+    .toISOString()
+    .slice(0, 10);
+}
+
+function addUtcDaysToIso(date, days) {
+  const base = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+  return new Date(base + days * 86400000).toISOString().slice(0, 10);
+}
+
+function buildDateCandidate(year, month, day) {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return null;
+  }
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return date;
+}
+
+/**
+ * Parse Noon delivery ETA strings such as "GET IN <b>1 HR 30 MINS</b>",
+ * "Get it <b>Tomorrow</b>" or "Get it by <b>27 Dec</b>" into normalized
+ * text, ISO date and an estimated calendar-day count.
+ */
+export function parseEstimatedDeliveryDate(input, reference = new Date()) {
+  const now = resolveReferenceDate(reference);
+  let humanEtaRaw = null;
+  let dateFieldRaw = null;
+  if (typeof input === 'string') {
+    humanEtaRaw = input;
+    dateFieldRaw = input;
+  } else if (isPlainObject(input)) {
+    const humanCandidates = [
+      input.delivery_eta_text,
+      input.estimated_delivery,
+      input.estimatedDelivery,
+      input.delivery_eta,
+      input.deliveryEta,
+      input.rocket?.estimation_text,
+      input.delivery?.eta,
+      input.delivery?.text,
+      input.eta,
+    ];
+    for (const c of humanCandidates) {
+      if (typeof c === 'string' && c.trim() !== '') {
+        humanEtaRaw = c;
+        break;
+      }
+    }
+    const dateCandidates = [
+      input.estimated_delivery_date,
+      input.estimatedDeliveryDate,
+      input.delivery_date,
+      input.deliveryDate,
+    ];
+    for (const c of dateCandidates) {
+      if (typeof c === 'string' && c.trim() !== '') {
+        dateFieldRaw = c;
+        break;
+      }
+    }
+  }
+  const rawValue = dateFieldRaw ?? humanEtaRaw ?? extractRawDeliveryValue(input);
+  const etaText = cleanDeliveryText(humanEtaRaw ?? dateFieldRaw ?? rawValue);
+  const parseSourceText = cleanDeliveryText(dateFieldRaw ?? humanEtaRaw ?? rawValue);
+  const estimatedRaw =
+    dateFieldRaw !== null && dateFieldRaw !== undefined && dateFieldRaw !== ''
+      ? String(dateFieldRaw)
+      : rawValue === undefined || rawValue === null || rawValue === ''
+        ? null
+        : String(rawValue);
+  if (!etaText && !parseSourceText) {
+    return {
+      delivery_eta_text: null,
+      estimated_delivery_date: estimatedRaw,
+      estimated_delivery_date_iso: null,
+      delivery_days_estimate: null,
+    };
+  }
+
+  const todayIso = utcDateOnlyIso(now);
+  const baseUtcMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+  let kind = 'unknown';
+  let iso = null;
+  let days = null;
+
+  const markDays = (dayCount, nextKind) => {
+    const normalizedDays = Number.isFinite(dayCount) ? Math.max(0, Math.round(dayCount)) : null;
+    if (normalizedDays === null) return;
+    days = normalizedDays;
+    iso = addUtcDaysToIso(now, normalizedDays);
+    kind = nextKind || 'days';
+  };
+
+  const pickDate = (year, month, day, hasExplicitYear) => {
+    const explicitYear = hasExplicitYear ? year : now.getUTCFullYear();
+    let candidate = buildDateCandidate(explicitYear, month, day);
+    if (!candidate) return false;
+    if (!hasExplicitYear && candidate.getTime() < baseUtcMs) {
+      const nextYearCandidate = buildDateCandidate(explicitYear + 1, month, day);
+      if (nextYearCandidate) candidate = nextYearCandidate;
+    }
+    const diffDays = Math.round((candidate.getTime() - baseUtcMs) / 86400000);
+    iso = candidate.toISOString().slice(0, 10);
+    days = diffDays < 0 ? 0 : diffDays;
+    kind = 'date';
+    return true;
+  };
+
+  const tryParseText = (text) => {
+    if (!text || days !== null) return;
+    const lower = text.toLowerCase();
+
+    // Noon PDP v3 exact timestamp format: "MM-DD-YYYY, HH:mm:ss" (e.g. "12-26-2026, 17:00:00" or "01-05-2027, 17:00:00")
+    const noonUsTimestamp = text.match(/^\s*(\d{2})-(\d{2})-(\d{4})\s*,\s*\d{1,2}:\d{2}(?::\d{2})?\s*$/);
+    if (noonUsTimestamp) {
+      if (
+        pickDate(
+          Number(noonUsTimestamp[3]),
+          Number(noonUsTimestamp[1]),
+          Number(noonUsTimestamp[2]),
+          true,
+        )
+      ) {
+        return;
+      }
+    }
+
+    if (/day\s+after\s+tomorrow/.test(lower)) {
+      markDays(2, 'relative');
+    } else if (/\b(?:tomorrow|tmrw)\b/.test(lower)) {
+      markDays(1, 'relative');
+    } else if (/\b(?:today|tonight|same\s+day|now)\b/.test(lower)) {
+      markDays(0, 'relative');
+    } else if (/\bnext\s+day\b/.test(lower)) {
+      markDays(1, 'relative');
+    }
+
+    if (days === null) {
+      const hourMatch = lower.match(/\b(\d+(?:\.\d+)?)\s*(?:hr|hrs|hour|hours)\b/);
+      const minuteMatch = lower.match(/\b(\d+(?:\.\d+)?)\s*(?:min|mins|minute|minutes)\b/);
+      if (hourMatch || minuteMatch) {
+        markDays(0, 'hours');
+      }
+    }
+
+    if (days === null) {
+      const inDaysMatch = lower.match(
+        /\b(?:in\s+)?(\d+)\s*(?:-|to|–)\s*(\d+)\s*(?:working\s+|business\s+)?days?\b/,
+      );
+      if (inDaysMatch) {
+        markDays(Math.max(Number(inDaysMatch[1]), Number(inDaysMatch[2])), 'days');
+      }
+    }
+    if (days === null) {
+      const inDaysSingle = lower.match(
+        /\b(?:in|within)\s+(\d+)\s*(?:working\s+|business\s+)?days?\b/,
+      );
+      if (inDaysSingle) markDays(Number(inDaysSingle[1]), 'days');
+    }
+    if (days === null) {
+      const plainDays = lower.match(/\b(\d+)\s*(?:working\s+|business\s+)?days?\b/);
+      if (plainDays) markDays(Number(plainDays[1]), 'days');
+    }
+
+    if (days === null) {
+      const isoMatch = text.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+      if (isoMatch) {
+        pickDate(
+          Number(isoMatch[1]),
+          Number(isoMatch[2]),
+          Number(isoMatch[3]),
+          true,
+        );
+      }
+    }
+    if (days === null) {
+      const dayMonthMatch = text.match(
+        /\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?(?:\s*,?\s*(\d{4}))?\b/i,
+      );
+      if (dayMonthMatch) {
+        const month = MONTH_NAME_MAP[dayMonthMatch[2].toLowerCase()];
+        pickDate(
+          dayMonthMatch[3] ? Number(dayMonthMatch[3]) : now.getUTCFullYear(),
+          month,
+          Number(dayMonthMatch[1]),
+          Boolean(dayMonthMatch[3]),
+        );
+      }
+    }
+    if (days === null) {
+      const monthDayMatch = text.match(
+        /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s*,?\s*(\d{4}))?\b/i,
+      );
+      if (monthDayMatch) {
+        const month = MONTH_NAME_MAP[monthDayMatch[1].toLowerCase()];
+        pickDate(
+          monthDayMatch[3] ? Number(monthDayMatch[3]) : now.getUTCFullYear(),
+          month,
+          Number(monthDayMatch[2]),
+          Boolean(monthDayMatch[3]),
+        );
+      }
+    }
+    if (days === null) {
+      const numericDateMatch = text.match(/\b(\d{1,2})[\/.-](\d{1,2})(?:[\/.-](\d{2,4}))?\b/);
+      if (numericDateMatch) {
+        let year = numericDateMatch[3] ? Number(numericDateMatch[3]) : now.getUTCFullYear();
+        if (numericDateMatch[3] && year < 100) year += 2000;
+        const first = Number(numericDateMatch[1]);
+        const second = Number(numericDateMatch[2]);
+        let month = second;
+        let day = first;
+        if (second > 12 && first <= 12) {
+          month = first;
+          day = second;
+        }
+        pickDate(year, month, day, Boolean(numericDateMatch[3]));
+      }
+    }
+    if (days === null) {
+      const weekdayMatch = lower.match(
+        /\b(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|tues|wed|thu|thur|thurs|fri|sat)\b/,
+      );
+      if (weekdayMatch) {
+        const target = WEEKDAY_INDEX_MAP[weekdayMatch[1]];
+        if (target !== undefined) {
+          const current = now.getUTCDay();
+          const delta = (target - current + 7) % 7;
+          markDays(delta, 'weekday');
+        }
+      }
+    }
+  };
+
+  tryParseText(parseSourceText);
+  if (days === null && etaText && etaText !== parseSourceText) {
+    tryParseText(etaText);
+  }
+
+  const text = etaText ?? parseSourceText;
+  if (iso === null) iso = null;
+  if (days !== null && iso === null) iso = todayIso;
+
+  const result = {
+    delivery_eta_text: text,
+    estimated_delivery_date: estimatedRaw ?? text,
+    estimated_delivery_date_iso: iso,
+    delivery_days_estimate: days,
+  };
+  Object.defineProperties(result, {
+    raw: { value: estimatedRaw, enumerable: false },
+    text: { value: text, enumerable: false },
+    kind: { value: kind, enumerable: false },
+    iso: { value: iso, enumerable: false },
+    days: { value: days, enumerable: false },
+  });
+  return result;
+}
+
+function normalizeFlagList(value) {
+  const out = [];
+  const add = (item) => {
+    if (item === undefined || item === null) return;
+    if (Array.isArray(item)) {
+      for (const entry of item) add(entry);
+      return;
+    }
+    if (isPlainObject(item)) {
+      add(item.code ?? item.name ?? item.text ?? item.label ?? item.value ?? null);
+      return;
+    }
+    if (typeof item !== 'string') return;
+    for (const part of item.split(/[,\s;|]+/)) {
+      const normalized = part.trim().toLowerCase();
+      if (normalized && !out.includes(normalized)) out.push(normalized);
+    }
+  };
+  add(value);
+  return out;
+}
+
+function readBooleanField(source, keys) {
+  if (!isPlainObject(source)) return false;
+  for (const key of keys) {
+    const value = source[key];
+    if (value === true || value === 1) return true;
+    if (typeof value === 'string' && /^(?:true|1|yes)$/i.test(value.trim())) return true;
+  }
+  return false;
+}
+
+function readFulfillmentType(source) {
+  if (!isPlainObject(source)) return '';
+  for (const key of [
+    'fulfillment_type',
+    'fulfillmentType',
+    'fulfillment_channel',
+    'fulfillmentChannel',
+    'fulfillment',
+    'delivery_type',
+    'deliveryType',
+  ]) {
+    const value = source[key];
+    if (typeof value === 'string' && value.trim()) return value.trim().toLowerCase();
+  }
+  return '';
+}
+
+/**
+ * Classify Noon fulfillment flags such as rocket/fbn/express/global/longhaul/
+ * marketplace into booleans, a primary channel and an explanatory note.
+ */
+export function classifyFulfillmentChannel(input, extra = {}) {
+  let source = {};
+  let rawFlags;
+  if (Array.isArray(input) || typeof input === 'string') {
+    rawFlags = input;
+    source = isPlainObject(extra) ? extra : {};
+  } else if (isPlainObject(input)) {
+    source = { ...(isPlainObject(extra) ? extra : {}), ...input };
+    rawFlags =
+      input.flags ??
+      input.fulfillment_flags ??
+      input.fulfillmentFlags ??
+      (isPlainObject(input.fulfillment) ? input.fulfillment.flags : undefined);
+  } else if (isPlainObject(extra)) {
+    source = extra;
+    rawFlags = extra.flags ?? extra.fulfillment_flags ?? extra.fulfillmentFlags;
+  }
+  let flags = normalizeFlagList(rawFlags);
+  if (!flags.length) {
+    flags = normalizeFlagList(
+      source.flags ?? source.fulfillment_flags ?? source.fulfillmentFlags,
+    );
+  }
+  const rawType = readFulfillmentType(source);
+  const hasFlag = (...names) => names.some((name) => flags.includes(name));
+  const storeName =
+    source.store_name ??
+    source.storeName ??
+    source.seller_name ??
+    source.sellerName ??
+    (isPlainObject(source.seller) ? source.seller.name || source.seller.store_name : null) ??
+    (isPlainObject(source.store) ? source.store.name : null) ??
+    null;
+  const partnerCode =
+    source.partner_code ??
+    source.partnerCode ??
+    source.seller_code ??
+    source.sellerCode ??
+    null;
+  const rocketObject = source.rocket;
+  const hasRocketObject =
+    rocketObject === true ||
+    (isPlainObject(rocketObject) && Object.keys(rocketObject).length > 0);
+  const isRocket =
+    hasFlag('rocket', 'rocket_bulky', 'supermall') ||
+    hasRocketObject ||
+    /rocket|supermall/.test(rawType) ||
+    readBooleanField(source, ['is_rocket', 'isRocket']);
+  const isFbn =
+    hasFlag('fbn', 'fulfilled_by_noon', 'fulfilledby_noon') ||
+    /fbn|fulfilled[\s_-]*by[\s_-]*noon/.test(rawType) ||
+    readBooleanField(source, ['is_fbn', 'isFbn', 'fbn']);
+  const isExpress =
+    hasFlag('express', 'noon_express') ||
+    /express/.test(rawType) ||
+    readBooleanField(source, ['is_express', 'isExpress', 'express']);
+  const hasGlobalFlag =
+    hasFlag('global') ||
+    /global/.test(rawType) ||
+    readBooleanField(source, ['is_global', 'isGlobal']);
+  const isLonghaul =
+    hasFlag('longhaul', 'long_haul', 'long-haul') ||
+    /long[\s_-]*haul/.test(rawType) ||
+    readBooleanField(source, ['is_longhaul', 'isLonghaul', 'longhaul']);
+  const isGlobal = hasGlobalFlag;
+  const explicitMarketplace =
+    hasFlag('marketplace', 'seller_fulfilled') ||
+    /marketplace|seller/.test(rawType) ||
+    readBooleanField(source, ['is_marketplace', 'isMarketplace', 'marketplace']);
+  const hasExplicitChannel =
+    isRocket || isFbn || isExpress || isGlobal || isLonghaul || explicitMarketplace;
+  const inferredMarketplace =
+    !hasExplicitChannel &&
+    Boolean(
+      storeName ||
+        partnerCode ||
+        source.store ||
+        source.seller ||
+        source.store_id ||
+        source.partner_id,
+    );
+  const isMarketplace = explicitMarketplace || inferredMarketplace;
+  const isCrossBorderOfficial =
+    hasFlag('cross_border_official', 'cross-border-official', 'noon_global') ||
+    readBooleanField(source, [
+      'is_cross_border_official',
+      'isCrossBorderOfficial',
+      'cross_border_official',
+    ]) ||
+    hasGlobalFlag;
+
+  let channel = 'unknown';
+  if (isRocket) channel = 'rocket';
+  else if (isFbn) channel = 'fbn';
+  else if (isExpress) channel = 'express';
+  else if (hasGlobalFlag) channel = 'global';
+  else if (isLonghaul) channel = 'longhaul';
+  else if (isMarketplace) channel = 'marketplace';
+
+  let note;
+  switch (channel) {
+    case 'rocket':
+      note = hasFlag('rocket_bulky')
+        ? 'rocket_bulky: bulky Supermall / noon Express quick-delivery item (classified as rocket).'
+        : 'rocket: Supermall / noon Express quick-delivery channel (60-minute promise).';
+      break;
+    case 'fbn':
+      note = isLonghaul
+        ? "fbn + longhaul: Fulfilled by Noon with 'longhaul' flag ('Sourced by the seller after you order, so delivery takes longer than usual'; NOT officially labeled cross-border by Noon)."
+        : hasGlobalFlag
+          ? 'fbn + global: Fulfilled by Noon with official noon Global cross-border flag.'
+          : 'fbn: Fulfilled by Noon (FBN) local warehouse fulfillment.';
+      break;
+    case 'express':
+      note = 'express: Noon express delivery channel.';
+      break;
+    case 'global':
+      note =
+        'global: official cross-border (noon Global) shipping; prepaid may be required.';
+      break;
+    case 'longhaul':
+      note = isMarketplace
+        ? "longhaul: marketplace seller flag meaning 'Sourced by the seller after you order, so delivery takes longer than usual' (extended lead time; NOT officially labeled cross-border by Noon)."
+        : "longhaul: Noon 'longhaul' flag meaning 'Sourced by the seller after you order, so delivery takes longer than usual' (extended lead time; NOT officially labeled cross-border by Noon).";
+      break;
+    case 'marketplace':
+      note = explicitMarketplace
+        ? 'marketplace: seller-fulfilled marketplace shipping.'
+        : 'marketplace: inferred from store/seller information (no explicit fulfillment flag).';
+      break;
+    default:
+      note = 'unknown: no fulfillment flags or store/seller information.';
+      break;
+  }
+
+  return {
+    fulfillment_flags: flags,
+    is_fbn: isFbn,
+    is_global: isGlobal,
+    is_longhaul: isLonghaul,
+    is_marketplace: isMarketplace,
+    is_cross_border_official: isCrossBorderOfficial,
+    fulfillment_channel: channel,
+    fulfillment_channel_note: note,
+  };
+}
+
+function extractOfferBadges(source) {
+  if (!isPlainObject(source)) return [];
+  const badges = [];
+  const add = (value) => {
+    if (value === null || value === undefined || value === '') return;
+    if (Array.isArray(value)) {
+      for (const entry of value) add(entry);
+      return;
+    }
+    if (isPlainObject(value)) {
+      add(value.text ?? value.name ?? value.label ?? value.title ?? value.code ?? null);
+      return;
+    }
+    if (typeof value !== 'string') return;
+    const cleaned = cleanDeliveryText(value);
+    if (cleaned && !badges.includes(cleaned)) badges.push(cleaned);
+  };
+  add(source.offer_badges);
+  add(source.offerBadges);
+  add(source.badges);
+  add(source.badges_or_nudges);
+  if (Array.isArray(source.nudges)) {
+    for (const nudge of source.nudges) {
+      if (typeof nudge === 'string') add(nudge);
+      else if (isPlainObject(nudge)) add(nudge.text ?? nudge.name ?? nudge.code ?? null);
+    }
+  } else if (typeof source.nudges === 'string') {
+    add(source.nudges);
+  }
+  if (isPlainObject(source.deal_tag)) add(source.deal_tag.text ?? source.deal_tag.name);
+  else add(source.deal_tag);
+  const flags = normalizeFlagList(
+    source.flags ?? source.fulfillment_flags ?? source.fulfillmentFlags,
+  );
+  for (const flag of flags) {
+    if (!badges.includes(flag)) badges.push(flag);
+  }
+  return badges;
+}
+
 function normalizeFulfillment(hit) {
-  const flags = Array.isArray(hit.flags) ? hit.flags.map((f) => String(f).toLowerCase()) : [];
-  const rawType = hit.fulfillment_type || hit.fulfillmentType || hit.fulfillment || null;
+  const classification = classifyFulfillmentChannel(hit);
+  const rawType =
+    hit.fulfillment_type ||
+    hit.fulfillmentType ||
+    (typeof hit.fulfillment === 'string' ? hit.fulfillment : null);
   let fulfillmentType = rawType ? String(rawType) : null;
   if (!fulfillmentType) {
-    if (flags.includes('rocket') || hit.rocket) fulfillmentType = 'rocket';
-    else if (flags.includes('express')) fulfillmentType = 'express';
-    else if (flags.includes('global')) fulfillmentType = 'global';
-    else if (hit.store_name || hit.seller_name) fulfillmentType = 'marketplace';
+    if (classification.fulfillment_channel === 'rocket') fulfillmentType = 'rocket';
+    else if (
+      classification.fulfillment_channel === 'fbn' ||
+      classification.fulfillment_channel === 'express'
+    ) {
+      fulfillmentType = 'express';
+    } else if (classification.fulfillment_channel === 'global') {
+      fulfillmentType = 'global';
+    } else if (
+      classification.fulfillment_channel === 'longhaul' ||
+      classification.fulfillment_channel === 'marketplace'
+    ) {
+      fulfillmentType = 'marketplace';
+    }
   }
   const isExpress =
     hit.is_express === true ||
     hit.express === true ||
-    flags.includes('express') ||
-    flags.includes('rocket') ||
-    Boolean(hit.rocket) ||
-    /express|rocket|fbn/i.test(String(fulfillmentType || ''));
-  return { fulfillmentType, isExpress };
+    classification.fulfillment_channel === 'rocket' ||
+    classification.fulfillment_channel === 'fbn' ||
+    classification.fulfillment_channel === 'express' ||
+    /express|rocket|fbn|supermall/i.test(String(fulfillmentType || ''));
+  return { fulfillmentType, isExpress, classification };
 }
 
 function extractLowStockNudge(hit) {
@@ -1386,7 +2030,7 @@ async function fetchPdpCarousels(session, { siteConfig, carouselBody }) {
   return { carousels, dealExpires };
 }
 
-function normalizeApiOffer(offer, variant, product) {
+function normalizeApiOffer(offer, variant, product, options = {}) {
   const raw = isPlainObject(offer) ? offer : {};
   const sellerLab = isPlainObject(raw.partner_ratings_sellerlab) ? raw.partner_ratings_sellerlab : {};
   const price = toNumberOrNull(firstDefined(raw, ['price', 'regular_price', 'list_price']));
@@ -1399,7 +2043,9 @@ function normalizeApiOffer(offer, variant, product) {
   const stock = toNumberOrNull(
     firstDefined(raw, ['stock', 'stock_quantity', 'inventory', 'quantity', 'stock_minimum_quantity']),
   );
-  const { fulfillmentType, isExpress } = normalizeFulfillment(raw);
+  const { fulfillmentType, isExpress, classification } = normalizeFulfillment(raw);
+  const delivery = parseEstimatedDeliveryDate(raw, options?.now ?? new Date());
+  const offerBadges = extractOfferBadges(raw);
   const storeName =
     raw.store_name ||
     raw.storeName ||
@@ -1436,7 +2082,7 @@ function normalizeApiOffer(offer, variant, product) {
     stock,
     is_express: isExpress,
     fulfillment_type: fulfillmentType,
-    delivery_eta: extractDeliveryEta(raw),
+    delivery_eta: delivery.delivery_eta_text ?? extractDeliveryEta(raw),
     warranty: raw.warranty ?? raw.warranty_text ?? raw.warrantyText ?? null,
     seller_rating: sellerRating,
     seller_positive_pct: sellerPositivePct,
@@ -1444,6 +2090,19 @@ function normalizeApiOffer(offer, variant, product) {
     is_buyable: isBuyable,
     is_bestseller: Boolean(raw.is_bestseller ?? raw.isBestseller ?? raw.best_seller ?? false),
     nudges: Array.isArray(raw.nudges) ? raw.nudges : [],
+    fulfillment_flags: classification.fulfillment_flags,
+    is_fbn: classification.is_fbn,
+    is_global: classification.is_global,
+    is_longhaul: classification.is_longhaul,
+    is_marketplace: classification.is_marketplace,
+    is_cross_border_official: classification.is_cross_border_official,
+    fulfillment_channel: classification.fulfillment_channel,
+    fulfillment_channel_note: classification.fulfillment_channel_note,
+    delivery_eta_text: delivery.delivery_eta_text,
+    estimated_delivery_date: delivery.estimated_delivery_date,
+    estimated_delivery_date_iso: delivery.estimated_delivery_date_iso,
+    delivery_days_estimate: delivery.delivery_days_estimate,
+    offer_badges: offerBadges,
   };
 }
 
@@ -1646,7 +2305,7 @@ export function parseConditionalCouponOffer(discountTags, effectivePrice) {
   };
 }
 
-export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {}) {
+export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl, now } = {}) {
   const p = isPlainObject(payload?.product) ? payload.product : null;
   if (!p) return null;
   const config = siteConfig || resolveSite(undefined);
@@ -1665,7 +2324,7 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
       if (!isPlainObject(variant)) continue;
       const offers = Array.isArray(variant.offers) ? variant.offers : [];
       for (const offer of offers) {
-        const normalizedOffer = normalizeApiOffer(offer, variant, p);
+        const normalizedOffer = normalizeApiOffer(offer, variant, p, { now });
         allOffers.push(normalizedOffer);
         offerPairs.push({
           raw: isPlainObject(offer) ? offer : {},
@@ -1764,6 +2423,55 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
   const primarySalePrice = primaryOffer.sale_price ?? null;
   const primaryEffectivePrice =
     primaryOffer.effective_price ?? primarySalePrice ?? primaryPrice ?? null;
+  const hasPrimaryClassification =
+    primaryOffer.fulfillment_channel !== undefined &&
+    primaryOffer.fulfillment_channel !== null &&
+    Array.isArray(primaryOffer.fulfillment_flags);
+  const primaryClassification = hasPrimaryClassification
+    ? {
+        fulfillment_flags: primaryOffer.fulfillment_flags,
+        is_fbn: primaryOffer.is_fbn,
+        is_global: primaryOffer.is_global,
+        is_longhaul: primaryOffer.is_longhaul,
+        is_marketplace: primaryOffer.is_marketplace,
+        is_cross_border_official: primaryOffer.is_cross_border_official,
+        fulfillment_channel: primaryOffer.fulfillment_channel,
+        fulfillment_channel_note: primaryOffer.fulfillment_channel_note,
+      }
+    : classifyFulfillmentChannel(primaryOfferRaw);
+  const hasPrimaryDelivery =
+    primaryOffer.delivery_eta_text !== undefined ||
+    primaryOffer.estimated_delivery_date_iso !== undefined ||
+    primaryOffer.delivery_days_estimate !== undefined;
+  const primaryDelivery = hasPrimaryDelivery
+    ? {
+        delivery_eta_text: primaryOffer.delivery_eta_text ?? null,
+        estimated_delivery_date: primaryOffer.estimated_delivery_date ?? null,
+        estimated_delivery_date_iso: primaryOffer.estimated_delivery_date_iso ?? null,
+        delivery_days_estimate: primaryOffer.delivery_days_estimate ?? null,
+      }
+    : parseEstimatedDeliveryDate(primaryOfferRaw, now ?? new Date());
+  const primaryOfferBadges =
+    Array.isArray(primaryOffer.offer_badges) && primaryOffer.offer_badges.length
+      ? primaryOffer.offer_badges
+      : extractOfferBadges(primaryOfferRaw);
+  const primaryStoreName =
+    primaryOffer.store_name ??
+    primaryOfferRaw.store_name ??
+    primaryOfferRaw.storeName ??
+    primaryOfferRaw.seller_name ??
+    primaryOfferRaw.sellerName ??
+    (isPlainObject(primaryOfferRaw.seller)
+      ? primaryOfferRaw.seller.name || primaryOfferRaw.seller.store_name
+      : null) ??
+    null;
+  const primaryPartnerCode =
+    primaryOffer.partner_code ??
+    primaryOfferRaw.partner_code ??
+    primaryOfferRaw.partnerCode ??
+    primaryOfferRaw.seller_code ??
+    primaryOfferRaw.sellerCode ??
+    null;
   const extractRawDiscountTags = (source) => {
     if (!isPlainObject(source)) return [];
     if (Array.isArray(source.discount_tags) && source.discount_tags.length) {
@@ -1846,10 +2554,40 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
       effectivePrice: primaryEffectivePrice,
       listPrice: primaryPrice,
       currency: p.currency || config.currency,
-      seller: primaryOffer.store_name ?? null,
+      seller: primaryStoreName,
+      storeName: primaryStoreName,
+      store_name: primaryStoreName,
+      partnerCode: primaryPartnerCode,
+      partner_code: primaryPartnerCode,
       offerCode: primaryOffer.offer_code ?? p.offer_code ?? null,
       stock: primaryOffer.stock ?? null,
-      deliveryEta: primaryOffer.delivery_eta ?? null,
+      deliveryEta: primaryDelivery.delivery_eta_text ?? primaryOffer.delivery_eta ?? null,
+      deliveryEtaText: primaryDelivery.delivery_eta_text ?? null,
+      delivery_eta_text: primaryDelivery.delivery_eta_text ?? null,
+      estimatedDeliveryDate: primaryDelivery.estimated_delivery_date ?? null,
+      estimated_delivery_date: primaryDelivery.estimated_delivery_date ?? null,
+      estimatedDeliveryDateIso: primaryDelivery.estimated_delivery_date_iso ?? null,
+      estimated_delivery_date_iso: primaryDelivery.estimated_delivery_date_iso ?? null,
+      deliveryDaysEstimate: primaryDelivery.delivery_days_estimate ?? null,
+      delivery_days_estimate: primaryDelivery.delivery_days_estimate ?? null,
+      fulfillmentFlags: primaryClassification.fulfillment_flags,
+      fulfillment_flags: primaryClassification.fulfillment_flags,
+      isFbn: primaryClassification.is_fbn,
+      is_fbn: primaryClassification.is_fbn,
+      isGlobal: primaryClassification.is_global,
+      is_global: primaryClassification.is_global,
+      isLonghaul: primaryClassification.is_longhaul,
+      is_longhaul: primaryClassification.is_longhaul,
+      isMarketplace: primaryClassification.is_marketplace,
+      is_marketplace: primaryClassification.is_marketplace,
+      isCrossBorderOfficial: primaryClassification.is_cross_border_official,
+      is_cross_border_official: primaryClassification.is_cross_border_official,
+      fulfillmentChannel: primaryClassification.fulfillment_channel,
+      fulfillment_channel: primaryClassification.fulfillment_channel,
+      fulfillmentChannelNote: primaryClassification.fulfillment_channel_note,
+      fulfillment_channel_note: primaryClassification.fulfillment_channel_note,
+      offerBadges: primaryOfferBadges,
+      offer_badges: primaryOfferBadges,
       warranty: primaryOffer.warranty ?? null,
       offerCount: totalOffersCount,
       minOfferPrice,
@@ -1878,6 +2616,36 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
     isSellingFast,
     lowestPriceWindow,
     nudgesStructured,
+    fulfillment_flags: primaryClassification.fulfillment_flags,
+    is_fbn: primaryClassification.is_fbn,
+    is_global: primaryClassification.is_global,
+    is_longhaul: primaryClassification.is_longhaul,
+    is_marketplace: primaryClassification.is_marketplace,
+    is_cross_border_official: primaryClassification.is_cross_border_official,
+    fulfillment_channel: primaryClassification.fulfillment_channel,
+    fulfillment_channel_note: primaryClassification.fulfillment_channel_note,
+    delivery_eta_text: primaryDelivery.delivery_eta_text,
+    estimated_delivery_date: primaryDelivery.estimated_delivery_date,
+    estimated_delivery_date_iso: primaryDelivery.estimated_delivery_date_iso,
+    delivery_days_estimate: primaryDelivery.delivery_days_estimate,
+    offer_badges: primaryOfferBadges,
+    store_name: primaryStoreName,
+    partner_code: primaryPartnerCode,
+    fulfillmentFlags: primaryClassification.fulfillment_flags,
+    isFbn: primaryClassification.is_fbn,
+    isGlobal: primaryClassification.is_global,
+    isLonghaul: primaryClassification.is_longhaul,
+    isMarketplace: primaryClassification.is_marketplace,
+    isCrossBorderOfficial: primaryClassification.is_cross_border_official,
+    fulfillmentChannel: primaryClassification.fulfillment_channel,
+    fulfillmentChannelNote: primaryClassification.fulfillment_channel_note,
+    deliveryEtaText: primaryDelivery.delivery_eta_text,
+    estimatedDeliveryDate: primaryDelivery.estimated_delivery_date,
+    estimatedDeliveryDateIso: primaryDelivery.estimated_delivery_date_iso,
+    deliveryDaysEstimate: primaryDelivery.delivery_days_estimate,
+    offerBadges: primaryOfferBadges,
+    storeName: primaryStoreName,
+    partnerCode: primaryPartnerCode,
     aiOverview: p.ai_overview ?? null,
     earliestReviewDate: null,
     carousels: emptyCarousels(),
@@ -2055,6 +2823,12 @@ export async function fetchPdp(
       couponRule: 'best_single_coupon_only',
     };
   }
+  const ssrSellerName = isPlainObject(offerNode?.seller)
+    ? offerNode.seller.name
+    : offerNode?.seller || null;
+  const ssrClassification = classifyFulfillmentChannel({
+    store_name: ssrSellerName,
+  });
 
   return {
     dataSource: 'pdp_ssr_ldjson',
@@ -2093,7 +2867,38 @@ export async function fetchPdp(
       validFrom: offerNode?.validFrom || null,
       priceValidUntil: offerNode?.priceValidUntil || null,
       availability: offerNode?.availability || null,
-      seller: isPlainObject(offerNode?.seller) ? offerNode.seller.name : offerNode?.seller || null,
+      seller: ssrSellerName,
+      storeName: ssrSellerName,
+      store_name: ssrSellerName,
+      partnerCode: null,
+      partner_code: null,
+      deliveryEta: null,
+      deliveryEtaText: null,
+      delivery_eta_text: null,
+      estimatedDeliveryDate: null,
+      estimated_delivery_date: null,
+      estimatedDeliveryDateIso: null,
+      estimated_delivery_date_iso: null,
+      deliveryDaysEstimate: null,
+      delivery_days_estimate: null,
+      fulfillmentFlags: ssrClassification.fulfillment_flags,
+      fulfillment_flags: ssrClassification.fulfillment_flags,
+      isFbn: ssrClassification.is_fbn,
+      is_fbn: ssrClassification.is_fbn,
+      isGlobal: ssrClassification.is_global,
+      is_global: ssrClassification.is_global,
+      isLonghaul: ssrClassification.is_longhaul,
+      is_longhaul: ssrClassification.is_longhaul,
+      isMarketplace: ssrClassification.is_marketplace,
+      is_marketplace: ssrClassification.is_marketplace,
+      isCrossBorderOfficial: ssrClassification.is_cross_border_official,
+      is_cross_border_official: ssrClassification.is_cross_border_official,
+      fulfillmentChannel: ssrClassification.fulfillment_channel,
+      fulfillment_channel: ssrClassification.fulfillment_channel,
+      fulfillmentChannelNote: ssrClassification.fulfillment_channel_note,
+      fulfillment_channel_note: ssrClassification.fulfillment_channel_note,
+      offerBadges: [],
+      offer_badges: [],
     },
     allOffers: [],
     totalOffersCount: null,
@@ -2115,6 +2920,36 @@ export async function fetchPdp(
     isSellingFast: false,
     lowestPriceWindow: null,
     nudgesStructured: null,
+    fulfillment_flags: ssrClassification.fulfillment_flags,
+    is_fbn: ssrClassification.is_fbn,
+    is_global: ssrClassification.is_global,
+    is_longhaul: ssrClassification.is_longhaul,
+    is_marketplace: ssrClassification.is_marketplace,
+    is_cross_border_official: ssrClassification.is_cross_border_official,
+    fulfillment_channel: ssrClassification.fulfillment_channel,
+    fulfillment_channel_note: ssrClassification.fulfillment_channel_note,
+    delivery_eta_text: null,
+    estimated_delivery_date: null,
+    estimated_delivery_date_iso: null,
+    delivery_days_estimate: null,
+    offer_badges: [],
+    store_name: ssrSellerName,
+    partner_code: null,
+    fulfillmentFlags: ssrClassification.fulfillment_flags,
+    isFbn: ssrClassification.is_fbn,
+    isGlobal: ssrClassification.is_global,
+    isLonghaul: ssrClassification.is_longhaul,
+    isMarketplace: ssrClassification.is_marketplace,
+    isCrossBorderOfficial: ssrClassification.is_cross_border_official,
+    fulfillmentChannel: ssrClassification.fulfillment_channel,
+    fulfillmentChannelNote: ssrClassification.fulfillment_channel_note,
+    deliveryEtaText: null,
+    estimatedDeliveryDate: null,
+    estimatedDeliveryDateIso: null,
+    deliveryDaysEstimate: null,
+    offerBadges: [],
+    storeName: ssrSellerName,
+    partnerCode: null,
     aiOverview: null,
     earliestReviewDate,
     carousels,
@@ -2294,9 +3129,10 @@ export function parseBatchSkuInputs(input, { fsModule } = {}) {
   return out;
 }
 
-function flattenPdpForBatch(pdp, siteConfig) {
+export function flattenPdpForBatch(pdp, siteConfig) {
   const offers = isPlainObject(pdp.offers) ? pdp.offers : {};
   const allOffers = Array.isArray(pdp.allOffers) ? pdp.allOffers : [];
+  const primaryOffer = allOffers.length && isPlainObject(allOffers[0]) ? allOffers[0] : {};
   const specifications = isPlainObject(pdp.specifications) ? pdp.specifications : {};
   const sku = pdp.sku || null;
   const name = pdp.name || pdp.title || null;
@@ -2312,6 +3148,122 @@ function flattenPdpForBatch(pdp, siteConfig) {
   const allCouponCodes = Array.isArray(pdp.allCouponCodes)
     ? pdp.allCouponCodes.filter((code) => typeof code === 'string' && code)
     : [];
+  const pickField = (...values) => {
+    for (const value of values) {
+      if (value !== undefined && value !== null) return value;
+    }
+    return null;
+  };
+  const fulfillmentFlagsValue = pickField(
+    pdp.fulfillment_flags,
+    pdp.fulfillmentFlags,
+    primaryOffer.fulfillment_flags,
+    offers.fulfillment_flags,
+    offers.fulfillmentFlags,
+  );
+  const fulfillmentFlags = Array.isArray(fulfillmentFlagsValue) ? fulfillmentFlagsValue : [];
+  const isFbn = Boolean(
+    pickField(pdp.is_fbn, pdp.isFbn, primaryOffer.is_fbn, offers.is_fbn, offers.isFbn) ?? false,
+  );
+  const isGlobal = Boolean(
+    pickField(pdp.is_global, pdp.isGlobal, primaryOffer.is_global, offers.is_global, offers.isGlobal) ??
+      false,
+  );
+  const isLonghaul = Boolean(
+    pickField(
+      pdp.is_longhaul,
+      pdp.isLonghaul,
+      primaryOffer.is_longhaul,
+      offers.is_longhaul,
+      offers.isLonghaul,
+    ) ?? false,
+  );
+  const isMarketplace = Boolean(
+    pickField(
+      pdp.is_marketplace,
+      pdp.isMarketplace,
+      primaryOffer.is_marketplace,
+      offers.is_marketplace,
+      offers.isMarketplace,
+    ) ?? false,
+  );
+  const isCrossBorderOfficial = Boolean(
+    pickField(
+      pdp.is_cross_border_official,
+      pdp.isCrossBorderOfficial,
+      primaryOffer.is_cross_border_official,
+      offers.is_cross_border_official,
+      offers.isCrossBorderOfficial,
+    ) ?? false,
+  );
+  const fulfillmentChannel = pickField(
+    pdp.fulfillment_channel,
+    pdp.fulfillmentChannel,
+    primaryOffer.fulfillment_channel,
+    offers.fulfillment_channel,
+    offers.fulfillmentChannel,
+  );
+  const fulfillmentChannelNote = pickField(
+    pdp.fulfillment_channel_note,
+    pdp.fulfillmentChannelNote,
+    primaryOffer.fulfillment_channel_note,
+    offers.fulfillment_channel_note,
+    offers.fulfillmentChannelNote,
+  );
+  const deliveryEtaText = pickField(
+    pdp.delivery_eta_text,
+    pdp.deliveryEtaText,
+    primaryOffer.delivery_eta_text,
+    primaryOffer.delivery_eta,
+    offers.delivery_eta_text,
+    offers.deliveryEtaText,
+    offers.deliveryEta,
+  );
+  const estimatedDeliveryDate = pickField(
+    pdp.estimated_delivery_date,
+    pdp.estimatedDeliveryDate,
+    primaryOffer.estimated_delivery_date,
+    offers.estimated_delivery_date,
+    offers.estimatedDeliveryDate,
+  );
+  const estimatedDeliveryDateIso = pickField(
+    pdp.estimated_delivery_date_iso,
+    pdp.estimatedDeliveryDateIso,
+    primaryOffer.estimated_delivery_date_iso,
+    offers.estimated_delivery_date_iso,
+    offers.estimatedDeliveryDateIso,
+  );
+  const deliveryDaysEstimate = pickField(
+    pdp.delivery_days_estimate,
+    pdp.deliveryDaysEstimate,
+    primaryOffer.delivery_days_estimate,
+    offers.delivery_days_estimate,
+    offers.deliveryDaysEstimate,
+  );
+  const offerBadgesValue = pickField(
+    pdp.offer_badges,
+    pdp.offerBadges,
+    primaryOffer.offer_badges,
+    offers.offer_badges,
+    offers.offerBadges,
+  );
+  const offerBadges = Array.isArray(offerBadgesValue) ? offerBadgesValue : [];
+  const primaryStoreName = pickField(
+    pdp.store_name,
+    pdp.storeName,
+    primaryOffer.store_name,
+    offers.store_name,
+    offers.storeName,
+    offers.seller,
+    sellerNames[0],
+  );
+  const primaryPartnerCode = pickField(
+    pdp.partner_code,
+    pdp.partnerCode,
+    primaryOffer.partner_code,
+    offers.partner_code,
+    offers.partnerCode,
+  );
   const row = {
     sku,
     site: pdp.site || siteConfig?.site || null,
@@ -2327,7 +3279,22 @@ function flattenPdpForBatch(pdp, siteConfig) {
     sale_price: offers.salePrice ?? null,
     effective_price: offers.effectivePrice ?? offers.salePrice ?? offers.price ?? null,
     stock: offers.stock ?? null,
-    seller_name: offers.seller ?? null,
+    seller_name: offers.seller ?? primaryStoreName ?? null,
+    store_name: primaryStoreName,
+    partner_code: primaryPartnerCode,
+    fulfillment_flags: fulfillmentFlags,
+    is_fbn: isFbn,
+    is_global: isGlobal,
+    is_longhaul: isLonghaul,
+    is_marketplace: isMarketplace,
+    is_cross_border_official: isCrossBorderOfficial,
+    fulfillment_channel: fulfillmentChannel,
+    fulfillment_channel_note: fulfillmentChannelNote,
+    delivery_eta_text: deliveryEtaText,
+    estimated_delivery_date: estimatedDeliveryDate,
+    estimated_delivery_date_iso: estimatedDeliveryDateIso,
+    delivery_days_estimate: deliveryDaysEstimate,
+    offer_badges: offerBadges,
     total_offers_count: pdp.totalOffersCount ?? offers.offerCount ?? allOffers.length,
     other_offers_count: pdp.otherOffersCount ?? null,
     min_offer_price: offers.minOfferPrice ?? null,
@@ -2391,6 +3358,19 @@ function flattenPdpForBatch(pdp, siteConfig) {
     is_express: Boolean(offer.is_express),
     fulfillment_type: offer.fulfillment_type ?? null,
     delivery_eta: offer.delivery_eta ?? null,
+    fulfillment_flags: Array.isArray(offer.fulfillment_flags) ? offer.fulfillment_flags : [],
+    is_fbn: Boolean(offer.is_fbn),
+    is_global: Boolean(offer.is_global),
+    is_longhaul: Boolean(offer.is_longhaul),
+    is_marketplace: Boolean(offer.is_marketplace),
+    is_cross_border_official: Boolean(offer.is_cross_border_official),
+    fulfillment_channel: offer.fulfillment_channel ?? null,
+    fulfillment_channel_note: offer.fulfillment_channel_note ?? null,
+    delivery_eta_text: offer.delivery_eta_text ?? offer.delivery_eta ?? null,
+    estimated_delivery_date: offer.estimated_delivery_date ?? null,
+    estimated_delivery_date_iso: offer.estimated_delivery_date_iso ?? null,
+    delivery_days_estimate: offer.delivery_days_estimate ?? null,
+    offer_badges: Array.isArray(offer.offer_badges) ? offer.offer_badges : [],
     seller_rating: offer.seller_rating ?? null,
     seller_rating_count: offer.seller_rating_count ?? null,
   }));
@@ -2717,6 +3697,79 @@ export function summarizeVariantBreakdown(reviews) {
   return out;
 }
 
+const REVIEW_DATE_FIELDS = Object.freeze([
+  'updatedAt',
+  'updated_at',
+  'datePublished',
+  'date_published',
+  'date',
+  'createdAt',
+  'created_at',
+  'publishedAt',
+  'published_at',
+  'published',
+]);
+
+export function extractReviewDateBounds(input) {
+  let reviews = [];
+  if (Array.isArray(input)) reviews = input;
+  else if (isPlainObject(input)) {
+    if (Array.isArray(input.reviews)) reviews = input.reviews;
+    else if (Array.isArray(input.reviewList)) reviews = input.reviewList;
+    else if (Array.isArray(input.list)) reviews = input.list;
+  }
+  let earliestReviewDate = null;
+  let latestReviewDate = null;
+  let earliestMs = Infinity;
+  let latestMs = -Infinity;
+  let datedCount = 0;
+  let undatedCount = 0;
+  for (const review of reviews) {
+    let reviewDates = [];
+    if (typeof review === 'string') {
+      reviewDates = [review];
+    } else if (isPlainObject(review)) {
+      for (const key of REVIEW_DATE_FIELDS) {
+        const value = review[key];
+        if (value === undefined || value === null || value === '') continue;
+        if (typeof value === 'string') reviewDates.push(value);
+        else if (typeof value === 'number' && Number.isFinite(value)) {
+          reviewDates.push(new Date(value).toISOString());
+        } else if (value instanceof Date && !Number.isNaN(value.getTime())) {
+          reviewDates.push(value.toISOString());
+        }
+      }
+    }
+    let found = false;
+    for (const rawDate of reviewDates) {
+      const ms = Date.parse(rawDate);
+      if (!Number.isFinite(ms)) continue;
+      found = true;
+      datedCount += 1;
+      if (ms < earliestMs) {
+        earliestMs = ms;
+        earliestReviewDate = rawDate;
+      }
+      if (ms > latestMs) {
+        latestMs = ms;
+        latestReviewDate = rawDate;
+      }
+    }
+    if (!found) undatedCount += 1;
+  }
+  const result = { earliestReviewDate, latestReviewDate };
+  Object.defineProperties(result, {
+    earliest: { value: earliestReviewDate, enumerable: false },
+    latest: { value: latestReviewDate, enumerable: false },
+    earliestMs: { value: Number.isFinite(earliestMs) ? earliestMs : null, enumerable: false },
+    latestMs: { value: Number.isFinite(latestMs) ? latestMs : null, enumerable: false },
+    datedCount: { value: datedCount, enumerable: false },
+    undatedCount: { value: undatedCount, enumerable: false },
+    totalCount: { value: reviews.length, enumerable: false },
+  });
+  return result;
+}
+
 function slugifyProductTitle(value) {
   const slug = String(value ?? '')
     .trim()
@@ -2907,6 +3960,52 @@ async function attachAiSummary(session, siteConfig, skuValue, result) {
   return result;
 }
 
+const LISTING_DATE_PROXY_CAVEAT =
+  'Listing date proxy (上架时间代理口径): Noon exposes no official product listing/launch date; earliestReviewDate is strictly this listing\'s earliest written review date (该链接的最早评论时间, derived from updatedAt), NOT an official listing/creation timestamp.';
+const REVIEW_COUNT_SCOPE_CAVEAT =
+  'Noon review counts use different scopes: e.g. 241 family star ratings (product_rating.count, includes star-only ratings) vs 72 family written comments (familyCommentCount/totalCommentCount) vs 12 variant written comments (grouped=false summary.commentCount) vs 11 photo-only unique reviews (mode=images / images-list after deduping photo rows); do not sum across variants or equate these counts.';
+
+function buildEarliestReviewDateNote({
+  complete,
+  jumped,
+  totalPages,
+  startPage,
+  endPage,
+  sortFilter,
+  withEarliest,
+  scope,
+}) {
+  const parts = [
+    'Listing-date proxy (上架时间说明：该链接的最早评论时间): Noon has no official listing/launch date; earliestReviewDate is strictly the earliest written review date (updatedAt) of this listing, not the exact listing/creation date.',
+  ];
+  if (jumped) {
+    parts.push(
+      `Complete for time-sorted reviews: withEarliest jumped to last page ${totalPages} in one fetch (requested pages ${startPage}-${endPage}).`,
+    );
+  } else if (complete) {
+    parts.push(
+      totalPages !== null && totalPages !== undefined
+        ? `Complete: all ${totalPages} review pages were covered.`
+        : 'Complete: the fetched review pages cover the available list.',
+    );
+  } else {
+    parts.push(
+      `Incomplete: fetched pages ${startPage}-${endPage} of ${totalPages ?? 'unknown'} total pages; earliest date may be older on un-fetched pages.`,
+    );
+    if (withEarliest && sortFilter !== 'time') {
+      parts.push(
+        'withEarliest last-page jump is only supported with sort=time; use sort=time for a complete earliest date.',
+      );
+    } else if (!withEarliest) {
+      parts.push(
+        'Pass withEarliest (time sort) to jump to the last page, or fetch all pages, for a complete earliest bound.',
+      );
+    }
+  }
+  if (scope) parts.push(`Scope: ${scope}.`);
+  return parts.join(' ');
+}
+
 function buildEmptyFullReviewsResult({
   siteConfig,
   skuValue,
@@ -2920,6 +4019,7 @@ function buildEmptyFullReviewsResult({
   resolvedSlug,
   resolvedOfferCode,
   pdpRating,
+  withEarliest = false,
 }) {
   const familyRatingValue = toNumberOrNull(pdpRating?.value);
   const familyRatingCount = toNumberOrNull(pdpRating?.count);
@@ -2960,16 +4060,33 @@ function buildEmptyFullReviewsResult({
     skuInfo: null,
     variantBreakdown: [],
     reviews: [],
+    earliestReviewDate: null,
+    latestReviewDate: null,
+    earliestReviewDateComplete: false,
+    earliestReviewDateScope: 'empty',
+    earliestReviewDateNote: buildEarliestReviewDateNote({
+      complete: false,
+      jumped: false,
+      totalPages: null,
+      startPage,
+      endPage: startPage,
+      sortFilter,
+      withEarliest,
+      scope: 'empty',
+    }),
     filters: {
       ratings: ratingList,
       verifiedOnly: Boolean(verifiedOnly),
       imagesOnly: Boolean(imagesOnly),
       sort: sortFilter,
       grouped: groupedFlag,
+      withEarliest: Boolean(withEarliest),
     },
     caveats: [
       'Noon star rating and rating count are family/variant-level (shared across variant SKUs); do not treat them as SKU-specific or sum them across variants.',
       'No reviewLoaderData.reviewList was present in the SSR snapshot for this SKU/page.',
+      LISTING_DATE_PROXY_CAVEAT,
+      REVIEW_COUNT_SCOPE_CAVEAT,
     ],
   };
 }
@@ -2990,6 +4107,7 @@ export async function fetchReviews(
     sort,
     grouped = true,
     withAiSummary = false,
+    withEarliest = false,
     slug,
     offerCode,
   } = {},
@@ -3038,6 +4156,7 @@ export async function fetchReviews(
     let pagesFetched = 0;
     let endPage = startPage - 1;
     let lastHasMore = false;
+    let lastHasMoreKnown = false;
     let rawTotalPhotoRows = null;
     const bodyBase = {
       sku: skuValue,
@@ -3074,6 +4193,7 @@ export async function fetchReviews(
         if (parsedTotal !== null) rawTotalPhotoRows = parsedTotal;
       }
       lastHasMore = payload.hasMore === true;
+      lastHasMoreKnown = typeof payload.hasMore === 'boolean';
       rawPhotoRowCount += rawImages.length;
       for (const rawRow of rawImages) {
         const normalizedRow = normalizeImagesReview(rawRow, skuValue);
@@ -3095,6 +4215,11 @@ export async function fetchReviews(
       if (payload.hasMore === false) break;
     }
     const uniqueReviews = Array.from(uniqueByKey.values());
+    const dateBounds = extractReviewDateBounds(uniqueReviews);
+    const imagesComplete = !lastHasMore && lastHasMoreKnown;
+    const imagesScope = imagesComplete
+      ? 'images_list_all_pages'
+      : 'images_list_fetched_pages';
     const result = {
       site: siteConfig.site,
       currency: siteConfig.currency,
@@ -3114,16 +4239,33 @@ export async function fetchReviews(
       rawTotalPhotoRows,
       variantBreakdown: summarizeVariantBreakdown(uniqueReviews),
       reviews: uniqueReviews,
+      earliestReviewDate: dateBounds.earliestReviewDate,
+      latestReviewDate: dateBounds.latestReviewDate,
+      earliestReviewDateComplete: imagesComplete,
+      earliestReviewDateScope: imagesScope,
+      earliestReviewDateNote: buildEarliestReviewDateNote({
+        complete: imagesComplete,
+        jumped: false,
+        totalPages: null,
+        startPage,
+        endPage: endPage >= startPage ? endPage : startPage,
+        sortFilter,
+        withEarliest,
+        scope: imagesScope,
+      }),
       filters: {
         ratings: ratingList,
         verifiedOnly: Boolean(verifiedOnly),
         imagesOnly: true,
         sort: sortFilter,
         grouped: groupedFlag,
+        withEarliest: Boolean(withEarliest),
       },
       caveats: [
         'trust-api product-reviews/sku/images-list only returns photo-bearing reviews; written reviews without photos are not included.',
         'The images-list endpoint returns one row per photo; photo rows are deduplicated by uid and images are merged into a unique images[] array per review.',
+        LISTING_DATE_PROXY_CAVEAT,
+        REVIEW_COUNT_SCOPE_CAVEAT,
       ],
     };
     if (withAiSummary) {
@@ -3223,19 +4365,23 @@ export async function fetchReviews(
   let targetVariantLabel = null;
   let reviewsUrl = null;
   let firstPageEmpty = false;
-
-  for (let p = startPage; p < startPage + maxPages; p += 1) {
+  let lastRawListLength = 0;
+  const buildFullReviewsPageUrl = (pageNumber) => {
     const params = [];
     if (resolvedOfferCode) params.push(`o=${encodeURIComponent(resolvedOfferCode)}`);
     params.push(`review_grouped=${groupedFlag ? '1' : '0'}`);
-    params.push(`page=${p}`);
+    params.push(`page=${pageNumber}`);
     params.push(`review_sort=${encodeURIComponent(sortFilter)}`);
     if (verifiedOnly) params.push('review_verified=1');
     if (imagesOnly) params.push('review_images=1');
     if (ratingList.length > 0 && ratingList.length < 5) {
       params.push(`review_ratings=${ratingList.join(',')}`);
     }
-    const url = `https://www.noon.com/${siteConfig.urlPrefix}/customer-reviews/${encodeURIComponent(resolvedSlug)}/${encodeURIComponent(skuValue)}/?${params.join('&')}`;
+    return `https://www.noon.com/${siteConfig.urlPrefix}/customer-reviews/${encodeURIComponent(resolvedSlug)}/${encodeURIComponent(skuValue)}/?${params.join('&')}`;
+  };
+
+  for (let p = startPage; p < startPage + maxPages; p += 1) {
+    const url = buildFullReviewsPageUrl(p);
     if (!reviewsUrl) reviewsUrl = url;
     const snapshot = await session.loadPageSnapshot({
       site: siteConfig.site,
@@ -3291,6 +4437,7 @@ export async function fetchReviews(
       : Array.isArray(reviewList.reviews)
         ? reviewList.reviews
         : [];
+    lastRawListLength = rawList.length;
     rawRowCount += rawList.length;
     for (const rawReview of rawList) {
       const normalizedReview = normalizeFullReview(rawReview, skuValue, targetVariantLabel);
@@ -3324,11 +4471,48 @@ export async function fetchReviews(
       resolvedSlug,
       resolvedOfferCode,
       pdpRating,
+      withEarliest,
     });
     if (withAiSummary) {
       await attachAiSummary(session, siteConfig, skuValue, emptyResult);
     }
     return emptyResult;
+  }
+
+  const requestedEndPage = endPage >= startPage ? endPage : startPage;
+  let jumpedEarliestLastPage = null;
+  const earliestJumpReviews = [];
+  if (
+    withEarliest &&
+    sortFilter === 'time' &&
+    totalPages !== null &&
+    totalPages > requestedEndPage
+  ) {
+    const lastPageUrl = buildFullReviewsPageUrl(totalPages);
+    const jumpSnapshot = await session.loadPageSnapshot({
+      site: siteConfig.site,
+      url: lastPageUrl,
+      waitMs: 1200,
+    });
+    pagesFetched += 1;
+    jumpedEarliestLastPage = totalPages;
+    const jumpLoaderData = jumpSnapshot?.reviewLoaderData;
+    let jumpReviewList = jumpLoaderData?.reviewList ?? null;
+    if (!jumpReviewList && jumpLoaderData?.productReviews) {
+      jumpReviewList = buildProductReviewsFallback(jumpLoaderData.productReviews);
+    }
+    const jumpRawList = jumpReviewList
+      ? Array.isArray(jumpReviewList.list)
+        ? jumpReviewList.list
+        : Array.isArray(jumpReviewList.reviews)
+          ? jumpReviewList.reviews
+          : []
+      : [];
+    for (const rawReview of jumpRawList) {
+      earliestJumpReviews.push(
+        normalizeFullReview(rawReview, skuValue, targetVariantLabel),
+      );
+    }
   }
 
   const summary = isPlainObject(summaryRaw) ? summaryRaw : {};
@@ -3365,9 +4549,45 @@ export async function fetchReviews(
     summary.imageOnlyCount ?? summary.image_only_count ?? summary.imageCount,
   );
   const effectiveEndPage = endPage >= startPage ? endPage : startPage;
+  const dateBounds = extractReviewDateBounds([
+    ...uniqueReviews,
+    ...earliestJumpReviews,
+  ]);
+  const earliestReviewDate = dateBounds.earliestReviewDate;
+  const latestReviewDate = dateBounds.latestReviewDate;
+  const totalPagesKnown = totalPages !== null && totalPages > 0;
+  const allPagesCovered = totalPagesKnown && effectiveEndPage >= totalPages;
+  const inferredLastPage =
+    !totalPagesKnown &&
+    perPage !== null &&
+    lastRawListLength > 0 &&
+    lastRawListLength < perPage;
+  const jumpedEarliest = jumpedEarliestLastPage !== null;
+  const earliestReviewDateComplete = Boolean(
+    jumpedEarliest || allPagesCovered || inferredLastPage,
+  );
+  const earliestReviewDateScope = jumpedEarliest
+    ? 'time_sort_last_page'
+    : earliestReviewDateComplete
+      ? 'all_pages'
+      : sortFilter === 'time'
+        ? 'time_sort_fetched_pages'
+        : 'fetched_pages';
+  const earliestReviewDateNote = buildEarliestReviewDateNote({
+    complete: earliestReviewDateComplete,
+    jumped: jumpedEarliest,
+    totalPages,
+    startPage,
+    endPage: effectiveEndPage,
+    sortFilter,
+    withEarliest,
+    scope: earliestReviewDateScope,
+  });
   const pagesCapped = Boolean(totalPages !== null && effectiveEndPage < totalPages);
   const caveats = [
     'Noon star rating and rating count are family/variant-level (shared across variant SKUs); do not treat them as SKU-specific or sum them across variants.',
+    LISTING_DATE_PROXY_CAVEAT,
+    REVIEW_COUNT_SCOPE_CAVEAT,
   ];
   if (groupedFlag) {
     caveats.push(
@@ -3381,6 +4601,19 @@ export async function fetchReviews(
   if (imagesOnly) {
     caveats.push(
       'imagesOnly filters the review list to reviews with images; the summary block may still reflect all written reviews.',
+    );
+  }
+  if (jumpedEarliest) {
+    caveats.push(
+      `withEarliest performed a 1-jump fetch of the last page (page ${jumpedEarliestLastPage}) under sort=time to estimate the earliest review date; fetched pages still only contain the requested page range.`,
+    );
+  } else if (withEarliest && sortFilter !== 'time') {
+    caveats.push(
+      'withEarliest last-page jump only applies to sort=time; earliestReviewDate is incomplete for non-time sorts unless all pages were fetched.',
+    );
+  } else if (!earliestReviewDateComplete) {
+    caveats.push(
+      'earliestReviewDate is incomplete for the requested page range; pass withEarliest (time sort) or fetch all pages for a complete earliest bound.',
     );
   }
   const result = {
@@ -3420,12 +4653,18 @@ export async function fetchReviews(
     skuInfo,
     variantBreakdown: summarizeVariantBreakdown(uniqueReviews),
     reviews: uniqueReviews,
+    earliestReviewDate,
+    latestReviewDate,
+    earliestReviewDateComplete,
+    earliestReviewDateScope,
+    earliestReviewDateNote,
     filters: {
       ratings: ratingList,
       verifiedOnly: Boolean(verifiedOnly),
       imagesOnly: Boolean(imagesOnly),
       sort: sortFilter,
       grouped: groupedFlag,
+      withEarliest: Boolean(withEarliest),
     },
     caveats,
   };
@@ -3435,7 +4674,7 @@ export async function fetchReviews(
   return result;
 }
 
-function flattenReviewsBatchSku(sku, siteConfig, mode, groupedFlag, result) {
+export function flattenReviewsBatchSku(sku, siteConfig, mode, groupedFlag, result) {
   const summary = isPlainObject(result?.summary) ? result.summary : {};
   const breakdown = Array.isArray(result?.breakdown) ? result.breakdown : [];
   const starComment = (star) => {
@@ -3470,6 +4709,12 @@ function flattenReviewsBatchSku(sku, siteConfig, mode, groupedFlag, result) {
     pages_fetched: result?.pagesFetched ?? null,
     total_pages: result?.totalPages ?? null,
     pages_capped: result?.pagesCapped ?? null,
+    earliest_review_date: result?.earliestReviewDate ?? null,
+    latest_review_date: result?.latestReviewDate ?? null,
+    earliest_review_date_complete: result?.earliestReviewDateComplete ?? null,
+    earliest_review_date_scope: result?.earliestReviewDateScope ?? null,
+    earliest_review_date_note: result?.earliestReviewDateNote ?? null,
+    with_earliest: Boolean(result?.filters?.withEarliest),
     data_source: result?.dataSource ?? null,
     reviews_url: result?.reviewsUrl ?? null,
   };
@@ -3513,6 +4758,7 @@ export async function fetchReviewsBatch(
     imagesOnly = false,
     sort,
     withAiSummary = false,
+    withEarliest = false,
     checkpointPath,
     resume = true,
   } = {},
@@ -3606,6 +4852,7 @@ export async function fetchReviewsBatch(
         imagesOnly,
         sort,
         withAiSummary,
+        withEarliest,
       });
       const flattened = flattenReviewsBatchSku(
         sku,
@@ -3682,6 +4929,7 @@ export async function fetchReviewsBatch(
     currency: siteConfig.currency,
     mode: normalizedMode,
     grouped: groupedFlag,
+    withEarliest: Boolean(withEarliest),
     totalRequested: requested.length,
     resumedCount,
     fetchedCount,

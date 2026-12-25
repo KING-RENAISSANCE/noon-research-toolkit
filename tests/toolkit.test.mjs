@@ -56,6 +56,11 @@ import {
   extractLowStockNudgeValue,
   extractLowestPriceWindow,
   normalizeStructuredNudges,
+  parseEstimatedDeliveryDate,
+  classifyFulfillmentChannel,
+  extractReviewDateBounds,
+  flattenPdpForBatch,
+  flattenReviewsBatchSku,
 } from '../src/core/noon-api.mjs';
 import {
   canonicalizeBrandLabel,
@@ -1201,7 +1206,7 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.5.0');
+  assert.equal(versionEnvelope.data.version, '1.6.0');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1333,7 +1338,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
-  assert.equal(init.result.serverInfo.version, '1.5.0');
+  assert.equal(init.result.serverInfo.version, '1.6.0');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1455,7 +1460,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.5.0');
+  assert.equal(plugin.version, '1.6.0');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -6560,7 +6565,7 @@ test('v1.5 CLI smoke: reviews --no-grouped/--mode/--page/--pages validation and 
   ]) {
     assert.ok(usage.includes(required), `help usage missing ${required}`);
   }
-  assert.equal(helpEnvelope.data.version, '1.5.0');
+  assert.equal(helpEnvelope.data.version, '1.6.0');
 
   const cases = [
     ['reviews', '--no-grouped'],
@@ -6610,7 +6615,7 @@ test('v1.5 docs and skill sync mention reviews dual modes, grouped semantics, ba
   assert.equal(skill, pluginSkill, 'root and plugin SKILL.md must be byte-identical');
   for (const doc of documents) {
     for (const required of [
-      '1.5.0',
+      '1.6.0',
       '--mode full|images',
       'grouped',
       'family-level',
@@ -6628,4 +6633,682 @@ test('v1.5 docs and skill sync mention reviews dual modes, grouped semantics, ba
   const install = documents[1];
   const fenceRe = /````markdown\r?\n([\s\S]*?)\r?\n````/;
   assert.equal(readme.match(fenceRe)?.[1] || '', install.match(fenceRe)?.[1] || '');
+});
+
+// ---------------------------------------------------------------------------
+// v1.6.0 feature tests: fulfillment signals, delivery parsing & earliest reviews
+// ---------------------------------------------------------------------------
+
+test('v1.6 parseEstimatedDeliveryDate: hours, tomorrow, explicit dates, ranges and invalid input', () => {
+  const now = new Date('2026-12-24T08:00:00Z');
+  const express = parseEstimatedDeliveryDate('GET IN <b>1 HR 30 MINS</b>', now);
+  assert.equal(express.delivery_eta_text, 'GET IN 1 HR 30 MINS');
+  assert.equal(express.estimated_delivery_date, 'GET IN <b>1 HR 30 MINS</b>');
+  assert.equal(express.estimated_delivery_date_iso, '2026-12-24');
+  assert.equal(express.delivery_days_estimate, 0);
+
+  const tomorrow = parseEstimatedDeliveryDate('Get it <b>Tomorrow</b>', {
+    now,
+  });
+  assert.equal(tomorrow.delivery_eta_text, 'Get it Tomorrow');
+  assert.equal(tomorrow.estimated_delivery_date_iso, '2026-12-25');
+  assert.equal(tomorrow.delivery_days_estimate, 1);
+
+  const dec27 = parseEstimatedDeliveryDate('Get it by <b>27 Dec</b>', now);
+  assert.equal(dec27.delivery_eta_text, 'Get it by 27 Dec');
+  assert.equal(dec27.estimated_delivery_date_iso, '2026-12-27');
+  assert.equal(dec27.delivery_days_estimate, 3);
+
+  const nextJan = parseEstimatedDeliveryDate('Get it by <b>3 Jan</b>', now);
+  assert.equal(nextJan.estimated_delivery_date_iso, '2027-01-03');
+  assert.equal(nextJan.delivery_days_estimate, 10);
+
+  const range = parseEstimatedDeliveryDate('Get it in 2-4 days', now);
+  assert.equal(range.estimated_delivery_date_iso, '2026-12-28');
+  assert.equal(range.delivery_days_estimate, 4);
+
+  const explicitYear = parseEstimatedDeliveryDate('Get it by 27 December 2026', now);
+  assert.equal(explicitYear.estimated_delivery_date_iso, '2026-12-27');
+  assert.equal(explicitYear.delivery_days_estimate, 3);
+
+  const isoInput = parseEstimatedDeliveryDate({ estimated_delivery_date: '2026-12-29' }, now);
+  assert.equal(isoInput.delivery_eta_text, '2026-12-29');
+  assert.equal(isoInput.estimated_delivery_date_iso, '2026-12-29');
+  assert.equal(isoInput.delivery_days_estimate, 5);
+
+  const noonUsDate = parseEstimatedDeliveryDate(
+    {
+      estimated_delivery: 'Get it by <b>Jan 5</b>',
+      estimated_delivery_date: '01-05-2027, 17:00:00',
+    },
+    now,
+  );
+  assert.equal(noonUsDate.delivery_eta_text, 'Get it by Jan 5');
+  assert.equal(noonUsDate.estimated_delivery_date, '01-05-2027, 17:00:00');
+  assert.equal(noonUsDate.estimated_delivery_date_iso, '2027-01-05');
+  assert.equal(noonUsDate.delivery_days_estimate, 12);
+
+  const noonTomorrowDual = parseEstimatedDeliveryDate(
+    {
+      estimated_delivery: 'Get it <b>Tomorrow</b>',
+      estimated_delivery_date: '12-25-2026, 17:00:00',
+    },
+    now,
+  );
+  assert.equal(noonTomorrowDual.delivery_eta_text, 'Get it Tomorrow');
+  assert.equal(noonTomorrowDual.estimated_delivery_date, '12-25-2026, 17:00:00');
+  assert.equal(noonTomorrowDual.estimated_delivery_date_iso, '2026-12-25');
+  assert.equal(noonTomorrowDual.delivery_days_estimate, 1);
+
+  const today = parseEstimatedDeliveryDate('Get it <b>Today</b>', now);
+  assert.equal(today.delivery_days_estimate, 0);
+
+  const unknown = parseEstimatedDeliveryDate('Contact seller for ETA', now);
+  assert.equal(unknown.delivery_eta_text, 'Contact seller for ETA');
+  assert.equal(unknown.estimated_delivery_date_iso, null);
+  assert.equal(unknown.delivery_days_estimate, null);
+
+  const empty = parseEstimatedDeliveryDate(null, now);
+  assert.equal(empty.delivery_eta_text, null);
+  assert.equal(empty.estimated_delivery_date_iso, null);
+  assert.equal(empty.delivery_days_estimate, null);
+});
+
+test('v1.6 classifyFulfillmentChannel: rocket/fbn/global/longhaul/marketplace signals and notes', () => {
+  const rocket = classifyFulfillmentChannel(['rocket', 'quick_atc', 'nano']);
+  assert.deepEqual(rocket.fulfillment_flags, ['rocket', 'quick_atc', 'nano']);
+  assert.equal(rocket.fulfillment_channel, 'rocket');
+  assert.equal(rocket.is_fbn, false);
+  assert.equal(rocket.is_global, false);
+  assert.equal(rocket.is_marketplace, false);
+  assert.match(rocket.fulfillment_channel_note, /Supermall|rocket/i);
+
+  const fbn = classifyFulfillmentChannel({ flags: ['FBN', 'free_delivery_eligible'] });
+  assert.deepEqual(fbn.fulfillment_flags, ['fbn', 'free_delivery_eligible']);
+  assert.equal(fbn.is_fbn, true);
+  assert.equal(fbn.fulfillment_channel, 'fbn');
+  assert.match(fbn.fulfillment_channel_note, /FBN/);
+
+  const global = classifyFulfillmentChannel({ flags: ['prepaid', 'global'] });
+  assert.equal(global.is_global, true);
+  assert.equal(global.is_longhaul, false);
+  assert.equal(global.is_cross_border_official, true);
+  assert.equal(global.fulfillment_channel, 'global');
+  assert.match(global.fulfillment_channel_note, /cross-border/i);
+
+  const longhaul = classifyFulfillmentChannel({
+    flags: ['marketplace', 'quick_atc', 'longhaul', 'deal_tags'],
+    store_name: 'fuyaomaoyi',
+  });
+  assert.equal(longhaul.is_marketplace, true);
+  assert.equal(longhaul.is_longhaul, true);
+  assert.equal(longhaul.is_global, false);
+  assert.equal(longhaul.is_cross_border_official, false);
+  assert.equal(longhaul.fulfillment_channel, 'longhaul');
+  assert.ok(longhaul.fulfillment_channel_note.includes('marketplace'));
+  assert.match(longhaul.fulfillment_channel_note, /Sourced by the seller after you order/i);
+
+  const marketplace = classifyFulfillmentChannel({
+    flags: ['marketplace', 'quick_atc'],
+    store_name: 'P.C Planet',
+  });
+  assert.equal(marketplace.is_marketplace, true);
+  assert.equal(marketplace.fulfillment_channel, 'marketplace');
+
+  const inferred = classifyFulfillmentChannel({ store_name: 'Some Seller' });
+  assert.equal(inferred.is_marketplace, true);
+  assert.equal(inferred.fulfillment_channel, 'marketplace');
+  assert.match(inferred.fulfillment_channel_note, /inferred/i);
+
+  const legacyExpress = classifyFulfillmentChannel({ fulfillment_type: 'express' });
+  assert.equal(legacyExpress.fulfillment_channel, 'express');
+  assert.equal(legacyExpress.is_fbn, false);
+
+  const unknown = classifyFulfillmentChannel([]);
+  assert.equal(unknown.fulfillment_channel, 'unknown');
+  assert.deepEqual(unknown.fulfillment_flags, []);
+  assert.equal(unknown.is_fbn, false);
+  assert.equal(unknown.is_marketplace, false);
+  assert.equal(typeof unknown.fulfillment_channel_note, 'string');
+});
+
+test('v1.6 normalizeApiOffer/normalizePdpApiResponse/flattenPdpForBatch expose fulfillment signals and delivery fields', () => {
+  const now = new Date('2026-12-24T08:00:00Z');
+  const product = {
+    sku: 'N100',
+    product_title: 'Fulfillment Test SSD',
+    brand: 'Kingston',
+    offer_code: 'o1',
+    product_rating: { value: 4.7, count: 241 },
+    variants: [
+      {
+        variant: '1 TB',
+        offers: [
+          {
+            offer_code: 'o1',
+            sku: 'N100-1',
+            store_name: 'Noon FBN Store',
+            partner_code: 'partner-fbn',
+            price: 220,
+            sale_price: 200,
+            stock: 5,
+            flags: ['fbn', 'quick_atc', 'free_delivery_eligible'],
+            estimated_delivery_date: 'Get it <b>Tomorrow</b>',
+            badges: ['Noon Express'],
+            delivery_eta: 'Get it <b>Tomorrow</b>',
+            nudges: [{ code: 'x', text: 'Best Seller' }],
+            is_buyable: true,
+          },
+          {
+            offer_code: 'o2',
+            sku: 'N100-2',
+            store_name: 'Global HK',
+            partner_code: 'partner-global',
+            price: 230,
+            flags: ['global', 'prepaid'],
+            estimated_delivery_date: 'Get it by <b>27 Dec</b>',
+            is_buyable: true,
+          },
+          {
+            offer_code: 'o3',
+            sku: 'N100-3',
+            store_name: 'Market Seller',
+            partner_code: 'partner-market',
+            price: 240,
+            flags: ['marketplace', 'longhaul'],
+            estimated_delivery_date: 'Get it by <b>29 Dec</b>',
+            is_buyable: true,
+          },
+        ],
+      },
+    ],
+  };
+  const normalized = normalizePdpApiResponse(
+    { product },
+    {
+      siteConfig: resolveSite('uae-en'),
+      sku: 'N100',
+      pdpUrl: 'https://www.noon.com/uae-en/-/N100/p/',
+      now,
+    },
+  );
+  assert.equal(normalized.allOffers.length, 3);
+  const offer1 = normalized.allOffers[0];
+  assert.deepEqual(offer1.fulfillment_flags, ['fbn', 'quick_atc', 'free_delivery_eligible']);
+  assert.equal(offer1.is_fbn, true);
+  assert.equal(offer1.is_marketplace, false);
+  assert.equal(offer1.fulfillment_channel, 'fbn');
+  assert.match(offer1.fulfillment_channel_note, /FBN/);
+  assert.equal(offer1.delivery_eta_text, 'Get it Tomorrow');
+  assert.equal(offer1.estimated_delivery_date, 'Get it <b>Tomorrow</b>');
+  assert.equal(offer1.estimated_delivery_date_iso, '2026-12-25');
+  assert.equal(offer1.delivery_days_estimate, 1);
+  assert.deepEqual(offer1.offer_badges, [
+    'Noon Express',
+    'Best Seller',
+    'fbn',
+    'quick_atc',
+    'free_delivery_eligible',
+  ]);
+  assert.equal(offer1.store_name, 'Noon FBN Store');
+  assert.equal(offer1.partner_code, 'partner-fbn');
+
+  const offer2 = normalized.allOffers[1];
+  assert.equal(offer2.is_global, true);
+  assert.equal(offer2.is_cross_border_official, true);
+  assert.equal(offer2.fulfillment_channel, 'global');
+  assert.equal(offer2.estimated_delivery_date_iso, '2026-12-27');
+  assert.equal(offer2.delivery_days_estimate, 3);
+
+  const offer3 = normalized.allOffers[2];
+  assert.equal(offer3.is_marketplace, true);
+  assert.equal(offer3.is_longhaul, true);
+  assert.equal(offer3.is_global, false);
+  assert.equal(offer3.is_cross_border_official, false);
+  assert.equal(offer3.fulfillment_channel, 'longhaul');
+  assert.equal(offer3.estimated_delivery_date_iso, '2026-12-29');
+  assert.equal(offer3.delivery_days_estimate, 5);
+
+  // normalizePdpApiResponse mirrors primary offer signals in both snake_case and camelCase.
+  assert.equal(normalized.store_name, 'Noon FBN Store');
+  assert.equal(normalized.partner_code, 'partner-fbn');
+  assert.deepEqual(normalized.fulfillment_flags, offer1.fulfillment_flags);
+  assert.equal(normalized.is_fbn, true);
+  assert.equal(normalized.isFbn, true);
+  assert.equal(normalized.fulfillment_channel, 'fbn');
+  assert.equal(normalized.fulfillmentChannel, 'fbn');
+  assert.equal(normalized.delivery_eta_text, 'Get it Tomorrow');
+  assert.equal(normalized.deliveryEtaText, 'Get it Tomorrow');
+  assert.equal(normalized.estimated_delivery_date_iso, '2026-12-25');
+  assert.equal(normalized.estimatedDeliveryDateIso, '2026-12-25');
+  assert.equal(normalized.delivery_days_estimate, 1);
+  assert.equal(normalized.deliveryDaysEstimate, 1);
+  assert.deepEqual(normalized.offers.offer_badges, offer1.offer_badges);
+  assert.equal(normalized.offers.store_name, 'Noon FBN Store');
+  assert.equal(normalized.offers.partner_code, 'partner-fbn');
+  assert.equal(normalized.offers.is_fbn, true);
+  assert.equal(normalized.offers.fulfillment_channel, 'fbn');
+
+  const flattened = flattenPdpForBatch(normalized, resolveSite('uae-en'));
+  const row = flattened.row;
+  assert.equal(row.sku, 'N100');
+  assert.equal(row.store_name, 'Noon FBN Store');
+  assert.equal(row.partner_code, 'partner-fbn');
+  assert.deepEqual(row.fulfillment_flags, offer1.fulfillment_flags);
+  assert.equal(row.is_fbn, true);
+  assert.equal(row.is_global, false);
+  assert.equal(row.is_longhaul, false);
+  assert.equal(row.is_marketplace, false);
+  assert.equal(row.is_cross_border_official, false);
+  assert.equal(row.fulfillment_channel, 'fbn');
+  assert.match(row.fulfillment_channel_note, /FBN/);
+  assert.equal(row.delivery_eta_text, 'Get it Tomorrow');
+  assert.equal(row.estimated_delivery_date, 'Get it <b>Tomorrow</b>');
+  assert.equal(row.estimated_delivery_date_iso, '2026-12-25');
+  assert.equal(row.delivery_days_estimate, 1);
+  assert.deepEqual(row.offer_badges, offer1.offer_badges);
+  assert.equal(flattened.offerRows.length, 3);
+  assert.equal(flattened.offerRows[0].partner_code, 'partner-fbn');
+  assert.equal(flattened.offerRows[0].is_fbn, true);
+  assert.equal(flattened.offerRows[0].delivery_days_estimate, 1);
+  assert.equal(flattened.offerRows[1].fulfillment_channel, 'global');
+  assert.equal(flattened.offerRows[1].is_cross_border_official, true);
+  assert.equal(flattened.offerRows[2].fulfillment_channel, 'longhaul');
+  assert.equal(flattened.offerRows[2].is_longhaul, true);
+});
+
+test('v1.6 extractReviewDateBounds: earliest/latest across date fields and invalid entries', () => {
+  const bounds = extractReviewDateBounds([
+    { uid: 'a', updatedAt: '2026-05-01T00:00:00Z' },
+    { uid: 'b', updated_at: '2024-01-15T00:00:00Z' },
+    { uid: 'c', datePublished: '2025-03-04T00:00:00Z' },
+    { uid: 'd', updatedAt: 'not-a-date' },
+    { uid: 'e' },
+  ]);
+  assert.equal(bounds.earliestReviewDate, '2024-01-15T00:00:00Z');
+  assert.equal(bounds.latestReviewDate, '2026-05-01T00:00:00Z');
+  assert.deepEqual(extractReviewDateBounds([]), {
+    earliestReviewDate: null,
+    latestReviewDate: null,
+  });
+  const fromResult = extractReviewDateBounds({
+    reviews: [
+      { updatedAt: '2023-02-03T00:00:00Z' },
+      { updatedAt: '2026-12-01T00:00:00Z' },
+    ],
+  });
+  assert.equal(fromResult.earliestReviewDate, '2023-02-03T00:00:00Z');
+  assert.equal(fromResult.latestReviewDate, '2026-12-01T00:00:00Z');
+});
+
+test('v1.6 fetchReviews withEarliest: 1-jump last-page time-sort fetch, completeness fields, caveats and WAF 0-retry', async () => {
+  const makeSession = ({ totalPages = 5, failLastPage = false, pageOneCount = 2 } = {}) => {
+    const pageCalls = [];
+    const session = {
+      pageCalls,
+      async loadPageSnapshot({ url }) {
+        const page = Number(new URL(url).searchParams.get('page'));
+        pageCalls.push(page);
+        if (page === 1) {
+          const list = [];
+          for (let i = 0; i < pageOneCount; i += 1) {
+            list.push({
+              uid: `p1-${i}`,
+              sku: 'N1',
+              rating: 5,
+              comment: `recent ${i}`,
+              updatedAt: i === 0 ? '2026-06-01T00:00:00Z' : '2026-05-01T00:00:00Z',
+            });
+          }
+          return {
+            reviewLoaderData: {
+              reviewList: {
+                summary: { rating: 4.5, count: 241, commentCount: 72, totalCommentCount: 72 },
+                pagination: { totalPages, perPage: 2 },
+                list,
+              },
+            },
+          };
+        }
+        if (page === totalPages) {
+          if (failLastPage) {
+            throw new NoonToolError(
+              ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+              'blocked on last page',
+              'verify manually',
+              { status: 403 },
+            );
+          }
+          return {
+            reviewLoaderData: {
+              reviewList: {
+                list: [
+                  {
+                    uid: 'oldest-1',
+                    sku: 'N1',
+                    rating: 4,
+                    comment: 'old review',
+                    updatedAt: '2024-01-15T00:00:00Z',
+                  },
+                  {
+                    uid: 'oldest-2',
+                    sku: 'N1',
+                    rating: 4,
+                    comment: 'slightly newer old review',
+                    updatedAt: '2024-02-01T00:00:00Z',
+                  },
+                ],
+              },
+            },
+          };
+        }
+        return { reviewLoaderData: { reviewList: { list: [] } } };
+      },
+    };
+    return session;
+  };
+
+  const session = makeSession();
+  const result = await fetchReviews(session, {
+    site: 'uae-en',
+    sku: 'N1',
+    slug: 'test-slug',
+    offerCode: 'o1',
+    pages: 1,
+    withEarliest: true,
+  });
+  assert.deepEqual(session.pageCalls, [1, 5]);
+  assert.equal(result.pagesFetched, 2);
+  assert.equal(result.endPage, 1);
+  assert.equal(result.totalPages, 5);
+  assert.equal(result.uniqueReviewCount, 2);
+  assert.equal(result.reviews.length, 2, 'jump page is only used for date bounds');
+  assert.equal(result.earliestReviewDate, '2024-01-15T00:00:00Z');
+  assert.equal(result.latestReviewDate, '2026-06-01T00:00:00Z');
+  assert.equal(result.earliestReviewDateComplete, true);
+  assert.equal(result.earliestReviewDateScope, 'time_sort_last_page');
+  assert.match(result.earliestReviewDateNote, /last page 5/i);
+  assert.match(result.earliestReviewDateNote, /listing-date proxy/i);
+  assert.ok(result.earliestReviewDateNote.includes('该链接的最早评论时间'));
+  assert.equal(result.filters.withEarliest, true);
+  assert.ok(result.caveats.some((c) => /listing date proxy/i.test(c) && c.includes('该链接的最早评论时间')));
+  assert.ok(result.caveats.some((c) => /241/.test(c) && /72/.test(c)));
+  assert.ok(result.caveats.some((c) => /1-jump/i.test(c)));
+
+  // Default (withEarliest=false): no jump and incomplete when totalPages > endPage.
+  const noJumpSession = makeSession();
+  const noJump = await fetchReviews(noJumpSession, {
+    site: 'uae-en',
+    sku: 'N1',
+    slug: 'test-slug',
+    offerCode: 'o1',
+    pages: 1,
+  });
+  assert.deepEqual(noJumpSession.pageCalls, [1]);
+  assert.equal(noJump.earliestReviewDate, '2026-05-01T00:00:00Z');
+  assert.equal(noJump.latestReviewDate, '2026-06-01T00:00:00Z');
+  assert.equal(noJump.earliestReviewDateComplete, false);
+  assert.equal(noJump.earliestReviewDateScope, 'time_sort_fetched_pages');
+  assert.match(noJump.earliestReviewDateNote, /Incomplete/i);
+  assert.equal(noJump.filters.withEarliest, false);
+
+  // Fetching all pages (endPage >= totalPages) is complete without a jump.
+  const allPagesSession = makeSession({ totalPages: 2 });
+  const allPages = await fetchReviews(allPagesSession, {
+    site: 'uae-en',
+    sku: 'N1',
+    slug: 'test-slug',
+    offerCode: 'o1',
+    pages: 2,
+  });
+  assert.deepEqual(allPagesSession.pageCalls, [1, 2]);
+  assert.equal(allPages.earliestReviewDate, '2024-01-15T00:00:00Z');
+  assert.equal(allPages.earliestReviewDateComplete, true);
+  assert.equal(allPages.earliestReviewDateScope, 'all_pages');
+
+  // Non-time sort never performs the last-page jump and reports incomplete scope.
+  const nonTimeSession = makeSession();
+  const nonTime = await fetchReviews(nonTimeSession, {
+    site: 'uae-en',
+    sku: 'N1',
+    slug: 'test-slug',
+    offerCode: 'o1',
+    pages: 1,
+    sort: 'helpful',
+    withEarliest: true,
+  });
+  assert.deepEqual(nonTimeSession.pageCalls, [1]);
+  assert.equal(nonTime.earliestReviewDateComplete, false);
+  assert.equal(nonTime.earliestReviewDateScope, 'fetched_pages');
+  assert.match(nonTime.earliestReviewDateNote, /sort=time/i);
+  assert.ok(nonTime.caveats.some((c) => /sort=time/i.test(c)));
+
+  // WAF on the jump page aborts immediately with 0 retries.
+  const wafSession = makeSession({ failLastPage: true });
+  await assert.rejects(
+    () =>
+      fetchReviews(wafSession, {
+        site: 'uae-en',
+        sku: 'N1',
+        slug: 'test-slug',
+        offerCode: 'o1',
+        pages: 1,
+        withEarliest: true,
+      }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.deepEqual(wafSession.pageCalls, [1, 5]);
+});
+
+test('v1.6 fetchReviewsBatch withEarliest and flattenReviewsBatchSku propagate earliest_review_date fields', async () => {
+  const pageCalls = [];
+  const session = {
+    async fetchApiJson({ url }) {
+      if (url.includes('/u/-/N1/p/')) {
+        return {
+          data: {
+            product: {
+              sku: 'N1',
+              product_title: 'Product N1',
+              canonical_url: '/uae-en/product-n1/N1/p/',
+              offer_code: 'o1',
+              product_rating: { value: 4.5, count: 241 },
+            },
+          },
+        };
+      }
+      throw new Error(`unexpected URL ${url}`);
+    },
+    async loadPageSnapshot({ url }) {
+      const page = Number(new URL(url).searchParams.get('page'));
+      pageCalls.push(page);
+      if (page === 1) {
+        return {
+          reviewLoaderData: {
+            reviewList: {
+              skuInfo: {
+                productGroupVariant: [{ code: 'capacity', title: 'Capacity', value: '1 TB' }],
+              },
+              summary: {
+                rating: 4.5,
+                count: 241,
+                commentCount: 12,
+                totalCommentCount: 72,
+              },
+              pagination: { totalPages: 3, perPage: 25 },
+              list: [
+                {
+                  uid: 'r1',
+                  sku: 'N1',
+                  rating: 5,
+                  title: 'Recent',
+                  comment: 'Recent review',
+                  updatedAt: '2026-05-01T00:00:00Z',
+                },
+              ],
+            },
+          },
+        };
+      }
+      if (page === 3) {
+        return {
+          reviewLoaderData: {
+            reviewList: {
+              list: [
+                {
+                  uid: 'r-old',
+                  sku: 'N1',
+                  rating: 4,
+                  title: 'Old',
+                  comment: 'Old review',
+                  updatedAt: '2024-01-15T00:00:00Z',
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { reviewLoaderData: { reviewList: { list: [] } } };
+    },
+  };
+  const batch = await fetchReviewsBatch(session, {
+    site: 'uae-en',
+    skus: ['N1'],
+    mode: 'full',
+    withEarliest: true,
+  });
+  assert.deepEqual(pageCalls, [1, 3]);
+  assert.equal(batch.withEarliest, true);
+  assert.equal(batch.summaryRows.length, 1);
+  assert.equal(batch.reviewRows.length, 1, 'batch review rows still only contain requested pages');
+  const row = batch.summaryRows[0];
+  assert.equal(row.earliest_review_date, '2024-01-15T00:00:00Z');
+  assert.equal(row.latest_review_date, '2026-05-01T00:00:00Z');
+  assert.equal(row.earliest_review_date_complete, true);
+  assert.equal(row.earliest_review_date_scope, 'time_sort_last_page');
+  assert.match(row.earliest_review_date_note, /listing-date proxy/i);
+  assert.equal(row.with_earliest, true);
+
+  const direct = flattenReviewsBatchSku('N1', resolveSite('uae-en'), 'full', true, {
+    sku: 'N1',
+    site: 'uae-en',
+    mode: 'full',
+    earliestReviewDate: '2024-01-15T00:00:00Z',
+    latestReviewDate: '2026-05-01T00:00:00Z',
+    earliestReviewDateComplete: true,
+    earliestReviewDateScope: 'time_sort_last_page',
+    earliestReviewDateNote: 'listing-date proxy',
+    filters: { grouped: true, withEarliest: true },
+    reviews: [],
+  });
+  assert.equal(direct.summaryRow.earliest_review_date, '2024-01-15T00:00:00Z');
+  assert.equal(direct.summaryRow.latest_review_date, '2026-05-01T00:00:00Z');
+  assert.equal(direct.summaryRow.earliest_review_date_complete, true);
+  assert.equal(direct.summaryRow.earliest_review_date_scope, 'time_sort_last_page');
+  assert.equal(direct.summaryRow.earliest_review_date_note, 'listing-date proxy');
+});
+
+test('v1.6 CLI help/MCP schemas expose --with-earliest/withEarliest and tool descriptions mention v1.6 signals', async () => {
+  const cli = path.join(REPO_ROOT, 'bin', 'noon.mjs');
+  const help = await runProcessWithFiles([cli, '--help']);
+  assert.equal(help.code, 0, help.stderr);
+  const helpEnvelope = JSON.parse(help.stdout);
+  assert.equal(helpEnvelope.data.version, '1.6.0');
+  assert.ok(helpEnvelope.data.usage.includes('--with-earliest'));
+  assert.ok(helpEnvelope.data.usage.includes('noon reviews --batch'));
+
+  const requests = [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'toolkit-v16-test', version: '1.0.0' },
+      },
+    },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+  ];
+  const dir = await makeTempDir('mcp-v16-');
+  try {
+    const result = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs')], {
+      stdinText: `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      timeoutMs: 20000,
+      env: { NOON_HOME: dir },
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const messages = result.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== '')
+      .map((line) => JSON.parse(line));
+    const list = messages.find((m) => m.id === 2);
+    const tools = new Map(list.result.tools.map((t) => [t.name, t]));
+    assert.ok(tools.get('noon_reviews').inputSchema.properties.withEarliest);
+    assert.ok(tools.get('noon_reviews_batch').inputSchema.properties.withEarliest);
+    assert.match(tools.get('noon_reviews').description, /withEarliest/);
+    assert.match(tools.get('noon_reviews').description, /earliestReviewDate/);
+    assert.match(tools.get('noon_reviews_batch').description, /withEarliest/);
+    assert.match(tools.get('noon_reviews_batch').description, /earliest_review_date/);
+    assert.match(tools.get('noon_pdp').description, /fulfillment_channel/);
+    assert.match(tools.get('noon_pdp_batch').description, /offer_badges/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.6 docs and skill sync mention fulfillment signals, earliest review date, withEarliest and 241/72/12/11 count scopes', async () => {
+  const documents = {
+    readme: await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8'),
+    install: await fs.readFile(path.join(REPO_ROOT, 'INSTALL_PROMPT.md'), 'utf8'),
+    skill: await fs.readFile(
+      path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+      'utf8',
+    ),
+    pluginSkill: await fs.readFile(
+      path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
+      'utf8',
+    ),
+    rules: await fs.readFile(
+      path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+      'utf8',
+    ),
+  };
+  assert.equal(documents.skill, documents.pluginSkill, 'root and plugin SKILL.md must be byte-identical');
+  const requiredTokens = [
+    '1.6.0',
+    'parseEstimatedDeliveryDate',
+    'classifyFulfillmentChannel',
+    'fulfillment_flags',
+    'is_fbn',
+    'is_global',
+    'is_longhaul',
+    'is_marketplace',
+    'is_cross_border_official',
+    'fulfillment_channel',
+    'delivery_eta_text',
+    'estimated_delivery_date_iso',
+    'delivery_days_estimate',
+    'offer_badges',
+    'withEarliest',
+    '--with-earliest',
+    'earliest_review_date',
+    'earliestReviewDate',
+    '241',
+    '72',
+    '12',
+    '11',
+  ];
+  for (const [name, doc] of Object.entries(documents)) {
+    if (name === 'pluginSkill') continue;
+    for (const token of requiredTokens) {
+      assert.ok(doc.includes(token), `${name} missing v1.6 token "${token}"`);
+    }
+  }
+  const fenceRe = /````markdown\r?\n([\s\S]*?)\r?\n````/;
+  assert.equal(
+    documents.readme.match(fenceRe)?.[1] || '',
+    documents.install.match(fenceRe)?.[1] || '',
+  );
 });

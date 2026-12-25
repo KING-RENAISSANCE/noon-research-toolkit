@@ -40,7 +40,7 @@ import { downloadProductImages } from '../src/core/image-downloader.mjs';
 import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.5.0';
+let VERSION = '1.6.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -522,7 +522,7 @@ server.registerTool(
 server.registerTool(
   'noon_pdp',
   {
-    description: 'Load a product detail page via the fast v3 PDP JSON API (auto/api) or SSR JSON-LD (ssr), extracting full specifications, all offers, groups, offer validity, earliest review date and related carousels.',
+    description: 'Load a product detail page via the fast v3 PDP JSON API (auto/api) or SSR JSON-LD (ssr), extracting full specifications, all offers with fulfillment signals (fulfillment_flags, is_fbn, is_global, is_longhaul, is_marketplace, is_cross_border_official, fulfillment_channel, delivery_eta_text, estimated_delivery_date_iso, delivery_days_estimate, offer_badges), groups, offer validity, earliest review date and related carousels.',
     inputSchema: {
       skuOrUrl: z.string().describe('Noon SKU or product URL'),
       site: z.string().optional(),
@@ -546,7 +546,7 @@ server.registerTool(
 server.registerTool(
   'noon_pdp_batch',
   {
-    description: 'Fetch many PDPs sequentially via the fast v3 PDP JSON API (or SSR) with resumable NDJSON checkpointing; exports Products/Specifications/Offers/Meta XLSX sheets or a { meta, rows } JSON envelope.',
+    description: 'Fetch many PDPs sequentially via the fast v3 PDP JSON API (or SSR) with resumable NDJSON checkpointing; flattens per-offer fulfillment signals (fulfillment_channel, is_fbn/is_global/is_longhaul/is_marketplace/is_cross_border_official, delivery_eta_text, estimated_delivery_date_iso, delivery_days_estimate, offer_badges, store_name, partner_code); exports Products/Specifications/Offers/Meta XLSX sheets or a { meta, rows } JSON envelope.',
     inputSchema: {
       skus: z.array(z.string()).optional().describe('Array of SKUs or Noon product URLs'),
       inputPath: z.string().optional().describe('Path to a .txt/.csv/.json batch SKU file'),
@@ -702,7 +702,7 @@ server.registerTool(
 server.registerTool(
   'noon_reviews',
   {
-    description: 'Fetch product reviews (with server translations) and optional AI review summary for a SKU. mode=full reads the TanStack Router reviewLoaderData SSR page (full written reviews, multi-page, variant attribution); mode=images reads the trust-api images-list endpoint (photo-only reviews).',
+    description: 'Fetch product reviews (with server translations) and optional AI review summary for a SKU. mode=full reads the TanStack Router reviewLoaderData SSR page (full written reviews, multi-page, variant attribution); mode=images reads the trust-api images-list endpoint (photo-only reviews). withEarliest performs a 1-jump last-page fetch under sort=time (when totalPages > endPage) and returns earliestReviewDate/latestReviewDate/earliestReviewDateComplete/earliestReviewDateScope/earliestReviewDateNote with listing-date-proxy caveats.',
     inputSchema: {
       sku: z.string().describe('Noon SKU'),
       site: z.string().optional(),
@@ -716,6 +716,10 @@ server.registerTool(
       sort: z.string().optional().describe('Review sort: time, high, low, helpful (default time)'),
       grouped: z.boolean().optional().describe('Group variant reviews (default true for single SKU)'),
       withAiSummary: z.boolean().optional(),
+      withEarliest: z
+        .boolean()
+        .optional()
+        .describe('Time-sort 1-jump last-page fetch to estimate earliestReviewDate/latestReviewDate (listing-date proxy)'),
       inlineLimit: catalogShape.inlineLimit,
       outPath: catalogShape.outPath,
       format: catalogShape.format,
@@ -737,6 +741,7 @@ server.registerTool(
         sort: args.sort,
         grouped: args.grouped,
         withAiSummary: Boolean(args.withAiSummary),
+        withEarliest: Boolean(args.withEarliest),
       });
       const { data, savedTo } = await truncateListResult(result, 'reviews', args, 'reviews');
       return { data, metaExtra: { savedTo } };
@@ -746,7 +751,7 @@ server.registerTool(
 server.registerTool(
   'noon_reviews_batch',
   {
-    description: 'Fetch reviews for many SKUs sequentially (mode=full full-text SSR or mode=images photo-only), with resumable NDJSON checkpointing, per-SKU summary/review flattening, WAF 0-retry partial export, and 3-sheet XLSX (Summary/Reviews/Meta) or JSON/CSV export.',
+    description: 'Fetch reviews for many SKUs sequentially (mode=full full-text SSR or mode=images photo-only), with resumable NDJSON checkpointing, per-SKU summary/review flattening, withEarliest (1-jump last-page time-sort fetch) propagating earliest_review_date/latest_review_date/earliest_review_date_complete/earliest_review_date_scope/earliest_review_date_note to summaryRows, WAF 0-retry partial export, and 3-sheet XLSX (Summary/Reviews/Meta) or JSON/CSV export.',
     inputSchema: {
       skus: z.array(z.string()).optional().describe('Array of SKUs or Noon product URLs'),
       inputPath: z.string().optional().describe('Path to a .txt/.csv/.json batch SKU file'),
@@ -761,6 +766,10 @@ server.registerTool(
       imagesOnly: z.boolean().optional(),
       sort: z.string().optional().describe('Review sort: time, high, low, helpful'),
       withAiSummary: z.boolean().optional(),
+      withEarliest: z
+        .boolean()
+        .optional()
+        .describe('Time-sort 1-jump last-page fetch to estimate earliest_review_date / latest_review_date per SKU'),
       checkpointPath: z.string().optional().describe('NDJSON checkpoint path for resume'),
       resume: z.boolean().optional().describe('Resume from checkpointPath when present (default true)'),
       inlineLimit: catalogShape.inlineLimit,
@@ -831,6 +840,7 @@ server.registerTool(
           imagesOnly: Boolean(args.imagesOnly),
           sort: args.sort,
           withAiSummary: Boolean(args.withAiSummary),
+          withEarliest: Boolean(args.withEarliest),
           checkpointPath: args.checkpointPath,
           resume: args.resume,
         });

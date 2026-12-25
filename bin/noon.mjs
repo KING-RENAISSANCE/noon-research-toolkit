@@ -38,7 +38,7 @@ import { downloadProductImages } from '../src/core/image-downloader.mjs';
 import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.5.0';
+let packageVersion = '1.6.0';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -69,11 +69,11 @@ Usage:
        [--all-images] [--embed-xlsx <out.xlsx>] [--proxy <url>]
   noon reviews <sku> [--site uae-en] [--mode full|images] [--page <n>] [--pages 1..20] [--all-pages]
        [--ratings 1,2,3] [--verified] [--images-only] [--sort time|high|low|helpful]
-       [--grouped|--no-grouped] [--with-ai-summary] [--format json|csv|xlsx] [--out <file>]
+       [--grouped|--no-grouped] [--with-ai-summary] [--with-earliest] [--format json|csv|xlsx] [--out <file>]
   noon reviews --batch <file> [--skus s1,s2] [--site uae-en] [--mode full|images]
        [--page <n>] [--pages 1..20] [--all-pages] [--grouped|--no-grouped]
        [--ratings 1,2,3] [--verified] [--images-only] [--sort time|high|low|helpful]
-       [--with-ai-summary] [--checkpoint <jsonl>] [--no-resume] [--format json|csv|xlsx] [--out <file>]
+       [--with-ai-summary] [--with-earliest] [--checkpoint <jsonl>] [--no-resume] [--format json|csv|xlsx] [--out <file>]
   noon fx [pair] [--pair AED/CNY] [--base AED] [--quote CNY] [--site uae-en]
        [--source auto|boc|jsdelivr] [--quote-type spot_sell|spot_buy|boc_conversion|cash_sell|cash_buy]
        [--proxy <url>] [--format json|csv|xlsx] [--out <file>]
@@ -128,6 +128,7 @@ const PARSE_OPTIONS = {
   verified: { type: 'boolean' },
   grouped: { type: 'boolean' },
   'with-ai-summary': { type: 'boolean' },
+  'with-earliest': { type: 'boolean' },
   from: { type: 'string' },
   to: { type: 'string' },
   limit: { type: 'string' },
@@ -908,6 +909,7 @@ async function runCommand(opts, positionals) {
             imagesOnly: Boolean(opts['images-only']),
             sort: opts.sort,
             withAiSummary: Boolean(opts['with-ai-summary']),
+            withEarliest: Boolean(opts['with-earliest']),
             checkpointPath,
             resume: !opts['no-resume'],
           }),
@@ -968,6 +970,7 @@ async function runCommand(opts, positionals) {
         sort: opts.sort,
         grouped: groupedOpt,
         withAiSummary: Boolean(opts['with-ai-summary']),
+        withEarliest: Boolean(opts['with-earliest']),
       }),
     );
     const exported = await maybeExport(opts, result, result.reviews, 'Reviews', {
