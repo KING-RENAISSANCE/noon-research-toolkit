@@ -281,6 +281,7 @@ export class SnapshotStore {
     items,
     capturedAtUtc,
     earliestReviewMap,
+    replaceSameDay = false,
   }) {
     const siteConfig = resolveSite(site);
     const capturedAt = capturedAtUtc || new Date().toISOString();
@@ -375,8 +376,29 @@ export class SnapshotStore {
     };
 
     const seenSellerPairs = new Set();
+    let replacedRunIds = [];
     this.db.exec('BEGIN');
     try {
+      if (replaceSameDay) {
+        const existingRuns = this.db
+          .prepare(
+            `SELECT run_id FROM snapshot_runs
+             WHERE site = ?
+               AND COALESCE(source_type, '') = COALESCE(?, '')
+               AND COALESCE(target_key, '') = COALESCE(?, '')
+               AND substr(captured_at_utc, 1, 10) = substr(?, 1, 10)`,
+          )
+          .all(siteConfig.site, sourceType ?? null, targetKey ?? null, capturedAt);
+        replacedRunIds = existingRuns
+          .map((row) => Number(row.run_id))
+          .filter((id) => Number.isFinite(id));
+        if (replacedRunIds.length) {
+          const deleteRun = this.db.prepare('DELETE FROM snapshot_runs WHERE run_id = ?');
+          for (const runId of replacedRunIds) {
+            deleteRun.run(runId);
+          }
+        }
+      }
       const runResult = insertRun.run(
         capturedAt,
         siteConfig.site,
@@ -490,6 +512,7 @@ export class SnapshotStore {
         uniqueSkuCount: uniqueSkus.size,
         adCount,
         firstSeenNewCount,
+        replacedRunIds,
       };
     } catch (err) {
       try {
@@ -620,6 +643,29 @@ export class SnapshotStore {
     const fromMs = Date.parse(fromRow.captured_at_utc);
     const toMs = Date.parse(toRow.captured_at_utc);
     const daysBetween = Number.isFinite(fromMs) && Number.isFinite(toMs) ? (toMs - fromMs) / 86400000 : null;
+    const comparabilityWarnings = [];
+    if (daysBetween !== null && daysBetween < 0.04) {
+      comparabilityWarnings.push(
+        'Snapshots are less than 1 hour apart (same-day diff); velocity and rank deltas may be noisy.',
+      );
+    }
+    if (
+      fromRow.pages_fetched !== null &&
+      toRow.pages_fetched !== null &&
+      fromRow.pages_fetched !== undefined &&
+      toRow.pages_fetched !== undefined &&
+      Number(fromRow.pages_fetched) !== Number(toRow.pages_fetched)
+    ) {
+      comparabilityWarnings.push(
+        `Different page depth (from=${fromRow.pages_fetched} pages vs to=${toRow.pages_fetched} pages); newSkus/droppedSkus counts are not directly comparable.`,
+      );
+    }
+    if ((fromRow.fulfillment_filter || 'all') !== (toRow.fulfillment_filter || 'all')) {
+      comparabilityWarnings.push(
+        `Different fulfillment filter (from=${fromRow.fulfillment_filter || 'all'} vs to=${toRow.fulfillment_filter || 'all'}).`,
+      );
+    }
+    const comparable = comparabilityWarnings.length === 0;
     const cutoff90 = isoMinusDays(toRow.captured_at_utc, 90);
 
     for (const [sku, row] of toMap.entries()) {
@@ -771,6 +817,8 @@ export class SnapshotStore {
       fromRunId: Number(fromRow.run_id),
       toRunId: Number(toRow.run_id),
       daysBetween,
+      comparable,
+      comparabilityWarnings,
       newSkus,
       droppedSkus,
       priceChanges,
@@ -788,6 +836,8 @@ export class SnapshotStore {
         ratingVelocityCount: ratingVelocity.length,
         stockChangeCount: stockChanges.length,
         sellerBuyBoxSwitchCount: sellerBuyBoxSwitches.length,
+        comparable,
+        comparabilityWarnings,
       },
     };
   }

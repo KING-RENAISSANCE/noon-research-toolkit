@@ -1,6 +1,6 @@
 {
   "name": "noon-research-toolkit",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Local-first Noon multi-site market research toolkit (CLI + MCP server + cross-agent Skill + SQLite snapshots).",
   "type": "module",
   "engines": {

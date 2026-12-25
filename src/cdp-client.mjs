@@ -162,8 +162,10 @@ export class CdpClient {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    this.closeListeners = new Set();
     this.connected = false;
     this.closed = false;
+    this.closeEmitted = false;
   }
 
   connect(wsUrl, options = {}) {
@@ -173,6 +175,8 @@ export class CdpClient {
     if (this.ws) {
       throw new Error('CdpClient is already connected');
     }
+    this.closed = false;
+    this.closeEmitted = false;
     const log = typeof options.logger === 'function' ? options.logger : (...args) => console.error(...args);
     log(
       `[cdp] Connecting to loopback Chrome CDP at ${wsUrl}. ` +
@@ -243,8 +247,22 @@ export class CdpClient {
         const err = new Error(`CDP WebSocket closed (code ${code}${reasonText ? `: ${reasonText}` : ''})`);
         if (!settled) fail(err);
         this.#rejectAllPending(err);
+        if (!this.closeEmitted) {
+          this.#emitClose({ code, reason: reasonText });
+        }
       });
     });
+  }
+
+  #emitClose(info) {
+    this.closeEmitted = true;
+    for (const handler of Array.from(this.closeListeners)) {
+      try {
+        handler(info);
+      } catch (err) {
+        console.error(`[cdp] close handler threw: ${err?.message || err}`);
+      }
+    }
   }
 
   #rejectAllPending(err) {
@@ -340,6 +358,19 @@ export class CdpClient {
     };
   }
 
+  onClose(handler) {
+    this.closeListeners.add(handler);
+    return () => this.closeListeners.delete(handler);
+  }
+
+  isConnected() {
+    return Boolean(
+      this.connected &&
+        !this.closed &&
+        (!this.ws || this.ws.readyState === WebSocket.OPEN),
+    );
+  }
+
   async getTargets() {
     const result = await this.send('Target.getTargets');
     return Array.isArray(result.targetInfos) ? result.targetInfos : [];
@@ -368,6 +399,9 @@ export class CdpClient {
   async close() {
     if (!this.ws) {
       this.connected = false;
+      if (!this.closeEmitted) {
+        this.#emitClose({ code: null, reason: 'client_closed' });
+      }
       return;
     }
     const socket = this.ws;
@@ -376,6 +410,9 @@ export class CdpClient {
     this.closed = true;
     const err = new Error('CDP client closed');
     this.#rejectAllPending(err);
+    if (!this.closeEmitted) {
+      this.#emitClose({ code: null, reason: 'client_closed' });
+    }
     if (socket.readyState === WebSocket.CLOSED) return;
     await new Promise((resolve) => {
       let done = false;

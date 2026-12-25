@@ -2,12 +2,15 @@
 
 将下方代码块完整复制发给任意支持终端或 MCP 的 AI Agent（如 WorkBuddy、Antigravity、Claude Code、Codex、Cursor、OpenClaw 等），即可自动完成克隆、依赖安装、单元测试、客户端精准接入与隔离 Chrome 活体自检。
 
-> **v1.2.0 新增能力（安装后即可使用）**
-> - 官方品牌字典：`facets[code="brand"]` + `brand_code` -> `brand_canonical` / `brand_source`（`brand|brand_facet|brand_code|generic|unknown`），汇总输出 `genericBrandCount` / `brandSourceBreakdown`；商品行自带 `plp_specifications` 与 `is_selling_fast`（汇总 `sellingFast`）。
-> - 共享评论池检测：`suspected_shared_review_pool` / `review_pool_key` / `review_pool_sku_count`，汇总使用 `dedupedSeriesRatingCount` 与 `sharedReviewPoolWarning`（不要直接把变体 SKU 的 `rating_count` 相加）。
-> - 覆盖率与多排序：`coveragePct` / `coverageNote` 与 `--sweep-sorts`（默认 `popularity,price_asc,price_desc,new_arrivals`，可用 `--sorts` 自定义）。
-> - 快速 v3 PDP JSON API：`noon pdp <sku>`（约 0.5 秒，完整 `specifications` + `allOffers` + `groups`；`--ssr` 需要 `earliestReviewDate` 时使用）与可断点续跑 `noon pdp --batch <file> --out <xlsx|json>`（自动 checkpoint，4 表 XLSX：`Products` / `Specifications` / `Offers` / `Meta`）。
-> - MCP 工具共 16 个，新增 `noon_pdp_batch`；`noon_search` / `noon_category` 等支持 `sweepSorts` / `sorts`。
+> **v1.3.0 新增能力与语义修正（安装后即可使用）**
+> - **`stock` 重要 caveat**：API `stock` 是区域/offer 级库存配额（regional/offer-level quota，通常 1–3，capped at 10，分钟级 fluctuate minute-to-minute，NOT total seller warehouse stock），**不是**卖家仓库总库存；前端 `"Only X left"` 来自 `low_stock_nudge_value`，两者不要混用。
+> - **`best_price` 语义修正**：`best_price` 是 **Best Price with offers**（conditional coupon/offer price，条件性优惠券/支付优惠价，如 `FIRST15`），**不是历史最低价**；搜索/类目命中通常为 `null`，条件性券后价见 PDP/轮播的 `discountTags` / `bestPriceWithOffers` / `paymentOffers`（v3 API）或 `[data-qa="pdp-best-price-v2"]`（`--ssr`）。历史最低价窗口看 `lowest_price_window`（来自 `nudges[code="price"]`）与 `--price-drop`。列表 `price` 与 PDP `listPrice` 划线价（strikethrough）口径可能不同，比较优先用 `effective_price` / `salePrice`。
+> - **MCP 自动重连**：专用 Chrome 重启/断开后 MCP 自动重连一次，持续断连返回 `CHROME_NOT_READY`（非 `UNKNOWN_ERROR`）；WAF 403/429/CAPTCHA 始终立即停止且 0 重试。
+> - **PDP 与目录字段**：PDP `discountTags` / `allCouponCodes` / `bestPriceWithOffers` / `paymentOffers` / `cobrandCashback`；目录 `low_stock_nudge_value` / `lowest_price_window` / `nudges_structured`；批量 PDP 新增 `best_price_with_offers` / `best_price_save` / `best_price_coupon_code` / `best_price_conditional` / `all_coupon_codes` 列。
+> - **多报价与本地排序**：`--keep-offers`（MCP `keepOffers`）保留同 SKU 多卖家报价并输出 `offer_count_in_listing` / `seen_offer_codes` / `multiOfferSkuCount` / `hitsPerPageObserved`；`--rank-by` / `--top`（MCP `rankBy` / `top`）本地排序取 Top N。
+> - **快照可比性与同日替换**：`snapshot diff` 输出 `comparable` / `comparabilityWarnings`；`snapshot save --replace-today`（MCP `replaceSameDay`）替换同日 run 并返回 `replacedRunIds`。
+> - **历史 30 天不回填 caveat**：Noon 历史窗口只是服务端当前状态标签/筛选器，本地 SQLite 快照无法回填过去 30 天历史（historical 30-day no-backfill），需从首次采集起持续累积。
+> - 兼容保留 v1.2 能力：官方品牌字典/`brand_source`、共享评论池去重评分、`coveragePct` / `--sweep-sorts`、快速 v3 PDP API 与可断点续跑 `noon pdp --batch`（4 表 XLSX），MCP 共 16 个工具。
 
 ````markdown
 请帮我在这台电脑上安装并配置 `noon-research-toolkit`（Noon 阿联酋/沙特/埃及多站电商调研 CLI + MCP + Skill 工具包），Git 仓库地址：https://github.com/KING-RENAISSANCE/noon-research-toolkit.git
@@ -40,6 +43,7 @@
      - `noon doctor --site uae-en`
      - `noon suggest ssd --site uae-en`
    - 若冷启动偶发 `NETWORK_ERROR`（`status: 0`）可等待 2 秒重跑一次；若遇到真风控 `WAF_OR_CAPTCHA_BLOCKED`（403/429/验证码），立即停止并如实报告，不要重试或尝试绕过。
+   - 专用 Chrome 被关闭/重启后，MCP 持久会话会自动重连一次；若持续失败返回 `CHROME_NOT_READY`（绝不是 `UNKNOWN_ERROR`），重新执行 `noon browser start` 即可。
 
 5. **验收回报 & 输出「防呆上手卡片」（重要：让非技术用户装完立刻会用）**
    安装与自检完成后，**不要只丢一堆技术路径**，请用通俗易懂的中文分两部分回复我：
@@ -48,10 +52,10 @@
      - **防呆提醒**：如果我用的是 **WorkBuddy**，加粗提醒我先**完全退出并重启 WorkBuddy**，再到主界面 **「MCP 服务管理」→「我的 MCP」** 对 `noon-research` 点一次 **「信任」**；如果是 Cursor / Claude Desktop 提醒重启一次；如果已全部就绪则直接告诉我「无需额外操作，现在就可以直接提问」。
    - **第二部分（接下来怎么用——直接给我 5 条可复制的大白话提问模板）**：
      - 参照仓库 `README.md` 的「安装完成后怎么用」，把下面 5 类场景整理成我可以直接复制改词发给你的提问示例：
-       1. **看任意类目/关键词格局 + 导 Excel**（强调：可以直接贴任意 Noon 类目链接或搜索链接，也支持 `market-summary --query "关键词"`，自动去掉广告位，并可用 `--title-include`/`--title-exclude` 过滤标题）
+       1. **看任意类目/关键词格局 + 导 Excel**（强调：可以直接贴任意 Noon 类目链接或搜索链接，也支持 `market-summary --query "关键词"`，自动去掉广告位，并可用 `--title-include`/`--title-exclude` 过滤标题；需要保留同 SKU 多卖家报价用 `--keep-offers`，需要本地排序取前 N 用 `--rank-by` / `--top`）
        2. **找近 30 天新品黑马**（支持类目或 `new-winners --query "关键词"`，阿联酋 / 沙特 / 埃及切换）
        3. **阿联酋 / 沙特 / 埃及三站跨国对比**（类目或关键词均可）
        4. **扒竞品评论与差评痛点（VOC）**（强调：直接贴 SKU 或商品链接，自带阿语→英语翻译 + AI 摘要）
-       5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离）
+       5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离；同日重复采集可用 `snapshot save --replace-today`，`snapshot diff` 会提示 `comparable` / `comparabilityWarnings`）
      - 最后用 3 句防呆提示收尾：① 提问时带上「用 noon-research」或直接贴 Noon 链接最稳；② 专用 Chrome 窗口（独立于主浏览器）如果不小心关了，直接让你「启动 noon 专用浏览器」即可；③ 以后想更新工具，直接让你去仓库目录 `git pull` 并跑 `npm test`。
 ````

@@ -1,6 +1,6 @@
 # Noon 多站电商调研工具包（CLI + MCP + Skill + SQLite）
 
-Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.2.0**，新增官方品牌字典与 `brand_source`、原生 `plp_specifications` / `is_selling_fast`、共享评论池检测与去重评分总量、`coveragePct` / `--sweep-sorts` 多排序切片合并、快速 v3 PDP JSON API 与可断点续跑 `noon pdp --batch` 四表 XLSX 导出）。一套 `src/core/` 引擎同时驱动：
+Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.3.0**，新增 MCP 持久会话 Chrome 重启自动重连、PDP 条件性券后价 `discountTags` / `bestPriceWithOffers` / `paymentOffers`、`low_stock_nudge_value` / `lowest_price_window` / `nudges_structured`、`--keep-offers` 多报价透明化、`--rank-by` / `--top` 本地排序、`snapshot diff` 可比性守卫与 `--replace-today`；并修正 `best_price` 与 `stock` 语义）。一套 `src/core/` 引擎同时驱动：
 
 - **`noon` CLI**：统一 JSON 响应信封，支持 JSON / UTF-8 BOM CSV / ExcelJS XLSX 导出与大结果落盘。
 - **`noon-mcp` 薄层 stdio MCP Server**：基于官方 `@modelcontextprotocol/sdk` + `zod`，`stdout` 100% 纯净用于 JSON-RPC 帧通信。
@@ -13,6 +13,23 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 > - 内置专用隔离 Chrome（配置目录 `<NOON_HOME>/chrome-profile`，端口 **`9333`**），绝不读取或触碰用户主 Chrome 的 `Cookies` / `Login Data`。
 > - 所有落盘/日志/SQLite 元数据均经 `src/sanitize.mjs` 内存级脱敏。
 > - `src/core/*` 与 `src/cdp-client.mjs` 严禁 `console.log()`，保证 MCP `stdout` 零污染。
+
+## v1.3.0 新能力与语义修正（务必先读）
+
+> **`stock` 重要警告（醒目）**：API `stock` 是**区域 / offer 级库存配额（regional/offer-level quota，典型 1–3、封顶 10、分钟级波动，NOT total seller warehouse stock）**，**不是**卖家仓库总库存，不能当作全国/全仓库存或直接用于跨渠道销量估算。前端商品页显示的 **`"Only X left"` 来自 `low_stock_nudge_value`**（API 可能返回 0–3 但前端提示仅剩 1 件等），两者口径不同，请分开使用并注明局限。
+>
+> **`best_price` 语义修正**：`best_price` 是 **Best Price with offers**（conditional coupon/offer price，条件性优惠券/支付优惠后的估算价，例如新用户券 `FIRST15`），**不是历史最低价**。搜索/类目命中通常返回 `best_price: null`；轮播与 PDP（v3 API 的 `discountTags` / `bestPriceWithOffers`，或 `--ssr` 页面 DOM `[data-qa="pdp-best-price-v2"]`）才携带条件性券后优惠。历史最低价时间窗口看 `lowest_price_window`（来自 `nudges[code="price"]`，取值 `7_days` / `30_days` / `365_days`）以及 `--price-drop` 筛选。
+>
+> **价格划线口径警告（listing price vs PDP listPrice strikethrough caveat）**：列表 `price` 与 PDP `listPrice` / 划线价的来源口径可能不同（PDP `listPrice` 不一定等于列表 `price` 的划线价），做跨页面价格比较请统一优先使用 `effective_price` / `salePrice`，不要把 `price` 或 `listPrice` 当作历史原价真相。
+>
+> **历史 30 天不回填 caveat**：Noon 的 7/30/365 天最低价与新品窗口（`--price-drop` / `--new-arrivals` / `lowest_price_window`）只是服务端当前状态标签/筛选器，没有原生历史时间序列接口；本地 SQLite 快照只能从**首次采集开始向后累积**，无法回填过去 30 天或更早历史（historical 30-day no-backfill）。
+
+- **MCP 持久会话自动重连（F-01）**：CDP 客户端新增 close 监听与 `WebSocket` 健康检查；MCP 在专用 Chrome 重启/断开后自动重连一次，持久断连返回结构化 `CHROME_NOT_READY`（绝不会是裸 `UNKNOWN_ERROR`）；`403/429/CAPTCHA` 始终立即 `WAF_OR_CAPTCHA_BLOCKED` 且 **0 重试、绝不触发重连重试**。`noon_browser_status` / `noon_doctor` 返回 `mcpSession` 连接状态；`noon_browser_start` 在 wsUrl 变化或会话不健康时重置共享会话。
+- **PDP 条件性券后价（F-02）**：v3 API 解析 primary offer 的 `discount_tags`（或 `discount_tag_code` / `discount_tag_title` / `discount_tag_detail` / `discount_tag_terms` 单字段回退），输出 `discountTags`、`allCouponCodes` 与 `bestPriceWithOffers`（`price` / `save` / `couponCode` / `title` / `detail` / `terms` / `minOrderAmount` / `capAmount` / `conditional: true` / `source: "v3_discount_tags_estimated"`）；同时提取 `paymentOffers`（`[{ name, message }]`）与 `cobrandCashback`。`--ssr` 解析 `[data-qa="pdp-best-price-v2"]` 输出 `bestPriceWithOffers`（`source: "pdp_dom_best_price_v2"`）；批量 PDP 行新增 `best_price_with_offers` / `best_price_save` / `best_price_coupon_code` / `best_price_conditional` / `all_coupon_codes` 列。
+- **低库存 / 历史低价窗口 / 结构化 nudges（F-03、F-06）**：目录行新增 `low_stock_nudge_value`（优先 API 数值，其次从 `"Only X left"` / `"Last X"` 文本解析）、`lowest_price_window`（`7_days` / `30_days` / `365_days`）、`nudges_structured`（`[{ code, text }]`），并保留 `stock`、`low_stock_nudge`、`is_selling_fast`、`badges_or_nudges` 原字段。
+- **多卖家报价透明化（F-04、F-07）**：`dedupeProducts(items, { keepOffers: true })` / CLI `--keep-offers` / MCP `keepOffers` 按 `sku + offer_code` 去重，保留同一 SKU 的不同报价并及时去重完全相同的重复行；每行标注 `offer_count_in_listing` 与 `seen_offer_codes`，目录结果暴露 `multiOfferSkuCount`、`hitsPerPageObserved`（每页实际 hits 数数组，如 `[50, 50]`）与 `keepOffers`，并透传到 CLI/MCP `meta`。`snapshot save` 明确区分抓取层（`rawRowCount` / `adCount` / `adSharePct` / `fetchedRawRowCount` / `fetchedAdCount` / `fetchedAdSharePct`）与入库层（`savedRowCount` / `savedAdCount`）。
+- **本地排序与 Top-N（F-09）**：`--rank-by rating_count|rating_value|bsr|effective_price_asc|effective_price_desc|discount_pct` 与 `--top <n>`（MCP：`rankBy` / `top`）在去广告/去重/标题过滤之后本地排序，空值/NaN 始终排最后，确定性平手规则为 `rating_count desc -> bsr_numeric asc -> sku asc`；非法参数在发起网络请求前抛 `INVALID_ARGS`。
+- **快照可比性守卫与同日替换（F-08）**：`snapshot diff` 返回 `comparable` 与 `comparabilityWarnings`（顶层与 `summary` 均有）：同日相隔不足 1 小时、`pagesFetched` 页深不同、`fulfillmentFilter` 履约筛选不同都会给出警告；`snapshot save --replace-today`（MCP：`replaceSameDay`）在同一事务内删除同站点/来源/目标/日期的旧 run（级联删除其 `product_snapshots`）并返回 `replacedRunIds`。
 
 ## 环境要求
 
@@ -55,6 +72,7 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
      - `noon doctor --site uae-en`
      - `noon suggest ssd --site uae-en`
    - 若冷启动偶发 `NETWORK_ERROR`（`status: 0`）可等待 2 秒重跑一次；若遇到真风控 `WAF_OR_CAPTCHA_BLOCKED`（403/429/验证码），立即停止并如实报告，不要重试或尝试绕过。
+   - 专用 Chrome 被关闭/重启后，MCP 持久会话会自动重连一次；若持续失败返回 `CHROME_NOT_READY`（绝不是 `UNKNOWN_ERROR`），重新执行 `noon browser start` 即可。
 
 5. **验收回报 & 输出「防呆上手卡片」（重要：让非技术用户装完立刻会用）**
    安装与自检完成后，**不要只丢一堆技术路径**，请用通俗易懂的中文分两部分回复我：
@@ -63,11 +81,11 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
      - **防呆提醒**：如果我用的是 **WorkBuddy**，加粗提醒我先**完全退出并重启 WorkBuddy**，再到主界面 **「MCP 服务管理」→「我的 MCP」** 对 `noon-research` 点一次 **「信任」**；如果是 Cursor / Claude Desktop 提醒重启一次；如果已全部就绪则直接告诉我「无需额外操作，现在就可以直接提问」。
    - **第二部分（接下来怎么用——直接给我 5 条可复制的大白话提问模板）**：
      - 参照仓库 `README.md` 的「安装完成后怎么用」，把下面 5 类场景整理成我可以直接复制改词发给你的提问示例：
-       1. **看任意类目/关键词格局 + 导 Excel**（强调：可以直接贴任意 Noon 类目链接或搜索链接，也支持 `market-summary --query "关键词"`，自动去掉广告位，并可用 `--title-include`/`--title-exclude` 过滤标题）
+       1. **看任意类目/关键词格局 + 导 Excel**（强调：可以直接贴任意 Noon 类目链接或搜索链接，也支持 `market-summary --query "关键词"`，自动去掉广告位，并可用 `--title-include`/`--title-exclude` 过滤标题；需要保留同 SKU 多卖家报价用 `--keep-offers`，需要本地排序取前 N 用 `--rank-by` / `--top`）
        2. **找近 30 天新品黑马**（支持类目或 `new-winners --query "关键词"`，阿联酋 / 沙特 / 埃及切换）
        3. **阿联酋 / 沙特 / 埃及三站跨国对比**（类目或关键词均可）
        4. **扒竞品评论与差评痛点（VOC）**（强调：直接贴 SKU 或商品链接，自带阿语→英语翻译 + AI 摘要）
-       5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离）
+       5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离；同日重复采集可用 `snapshot save --replace-today`，`snapshot diff` 会提示 `comparable` / `comparabilityWarnings`）
      - 最后用 3 句防呆提示收尾：① 提问时带上「用 noon-research」或直接贴 Noon 链接最稳；② 专用 Chrome 窗口（独立于主浏览器）如果不小心关了，直接让你「启动 noon 专用浏览器」即可；③ 以后想更新工具，直接让你去仓库目录 `git pull` 并跑 `npm test`。
 ````
 
@@ -150,6 +168,7 @@ noon categories --site uae-en --query storage
 
 # 类目列表采集（默认 fulfillment=all 不限渠道；支持多页与去广告去重）
 noon category data-storage --site uae-en --pages 2 --exclude-ads --dedupe --format xlsx --out exports/storage-uae.xlsx
+noon search ssd --site uae-en --pages 2 --keep-offers --rank-by rating_count --top 20
 
 # 三站对比（自动切换站点上下文与币种 AED / SAR / EGP）
 noon category data-storage --site saudi-en --fulfillment all --pages 1
@@ -179,6 +198,7 @@ noon new-winners --query "sata ssd" --site uae-en --window 30_days --min-rating 
 
 # 关键词快照（与类目快照按 sourceType + targetKey 隔离）
 noon snapshot save --query "SATA SSD" --site uae-en --db exports/noon.sqlite
+noon snapshot save data-storage --site uae-en --pages 2 --replace-today --db exports/noon.sqlite
 noon snapshot list --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 noon snapshot diff --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 ```
@@ -194,7 +214,9 @@ noon snapshot diff --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 - 标题正则过滤：`--title-include` / `--title-exclude`（MCP: `titleInclude` / `titleExclude`）在去广告/去重之后执行；输出 `filteredOutCount` 与 `titleMatchSharePct`，同时保留抓取层原始 `rawRowCount`、`adCount`、`adSharePct` 不丢失。
 
 ### 价格字段语义
-- `price`：原价 / 划线价；`sale_price`：促销价；`best_price`：平台历史最低价标签（经常为 `null`/空）。
+- `price`：列表原价 / 划线价（strikethrough）；`sale_price`：促销价；**`best_price` 是 Best Price with offers**（条件性优惠券/支付优惠后的价格，例如新用户券 `FIRST15`），**不是历史最低价**。搜索/类目命中通常返回 `best_price: null`；条件性券后优惠在轮播和 PDP 的 `discountTags` / `bestPriceWithOffers`（v3 API）或 `[data-qa="pdp-best-price-v2"]`（`--ssr`）中提供。历史最低价窗口请看 `lowest_price_window`（来自 `nudges[code="price"]`）与 `--price-drop`。
+- **`stock` 不是总库存**：API `stock` 是区域 / offer 级库存配额（regional/offer-level quota，通常 1–3，capped at 10，分钟级 fluctuates minute-to-minute），NOT total seller warehouse stock，不是卖家仓库总库存；前端 `"Only X left"` 来自 `low_stock_nudge_value`。`lowest_price_window`（`7_days` / `30_days` / `365_days`）来自 `nudges[code="price"]`；`nudges_structured` 为 `[{ code, text }]`。
+- 列表 `price` 与 PDP `listPrice` / 划线价的来源口径可能不同，跨页面比较请优先使用 `effective_price` / `salePrice`。
 - **`effective_price`**（v1.1 新增，商品行和汇总均标注 `priceField: "effective_price (sale_price ?? price ?? best_price)"`）：实际成交价，按 `sale_price ?? price ?? best_price` 顺序取第一个非空值；做价格带/降价分析请优先使用它。
 
 ### 品牌大小写归一
@@ -268,9 +290,11 @@ noon snapshot diff --query "SATA SSD" --site uae-en --source-type search --db ex
 
 `snapshot diff` 输出 `sourceType`、新上榜/掉榜 SKU、价格变动、BSR 涨跌、评分数增量与日均评速、库存变化、BuyBox 卖家切换及 90 天跟卖卖家去重数；查找历史 run 时会按相同 `source_type` 隔离，避免类目与关键词快照混算。
 
+v1.3.0 起 `snapshot diff` 额外输出 `comparable` 与 `comparabilityWarnings`（顶层和 `summary` 内都有），当同日快照间隔不足 1 小时、页深 `pagesFetched` 不一致或履约筛选 `fulfillmentFilter` 不一致时给出不可直接比较警告；`snapshot save --replace-today`（MCP：`replaceSameDay`）会在同一事务内替换同站点/来源/目标/日期的旧快照并返回 `replacedRunIds`。注意 Noon 历史 30 天窗口无法回填（historical 30-day no-backfill），只能靠连续快照自行沉淀时间序列。
+
 ## MCP Server 接入
 
-`noon-mcp` 是薄层 stdio MCP Server，提供 16 个 `noon_*` 工具（含 v1.2 新增 `noon_pdp_batch`），复用常驻工作 Tab 与 FIFO 互斥锁；列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`、`sweepSorts` / `sorts`；`noon_suggest` 支持 `fallback`；`noon_pdp` 支持 `mode` / `withCarousels`；`noon_pdp_batch` 支持 `skus` / `inputPath` / `checkpointPath` / `resume` 与 4 表 XLSX 导出；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封（批量 PDP 为 `{ meta, rows }`），XLSX 自动带 `Meta` 表。
+`noon-mcp` 是薄层 stdio MCP Server，提供 16 个 `noon_*` 工具（含 v1.2 新增 `noon_pdp_batch`），复用常驻工作 Tab、FIFO 互斥锁与 v1.3.0 自动重连（Chrome 重启后自动重连一次，持续断连返回 `CHROME_NOT_READY`，WAF 0 重试）；`noon_browser_status` / `noon_doctor` 返回 `mcpSession` 连接状态。列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`、`sweepSorts` / `sorts`、`keepOffers`、`rankBy`、`top`；`noon_suggest` 支持 `fallback`；`noon_pdp` 支持 `mode` / `withCarousels`；`noon_pdp_batch` 支持 `skus` / `inputPath` / `checkpointPath` / `resume` 与 4 表 XLSX 导出；`noon_snapshot_save` 支持 `replaceSameDay`；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封（批量 PDP 为 `{ meta, rows }`），XLSX 自动带 `Meta` 表。
 
 可直接复制的配置见 [`examples/mcp_config.json`](examples/mcp_config.json)，适用于 Claude Desktop / Cursor / Codex / Antigravity：
 
@@ -304,7 +328,7 @@ noon snapshot diff --query "SATA SSD" --site uae-en --source-type search --db ex
 
 ```powershell
 node --check bin/noon.mjs bin/noon-mcp.mjs src/cdp-client.mjs src/core/errors.mjs src/core/site-registry.mjs src/core/browser-manager.mjs src/core/noon-session.mjs src/core/noon-api.mjs src/core/analytics.mjs src/core/snapshot-store.mjs src/core/exporters.mjs
-npm test            # 一期 tests/offline.test.mjs + 二期/v1.1/v1.2 tests/toolkit.test.mjs（全部离线，0 fail）
+npm test            # 一期 tests/offline.test.mjs + 二期/v1.1/v1.2/v1.3 tests/toolkit.test.mjs（全部离线，0 fail）
 npm run test:phase1
 npm run test:toolkit
 ```
@@ -322,20 +346,20 @@ npm run export      # 一期样本导出
 ## 目录结构
 
 ```text
-bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.2 多排序/PDP 批量/导出信封）
+bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.3 排序/多报价/快照可比性/导出信封）
 bin/noon-mcp.mjs             stdio MCP Server（16 个 noon_* 工具）
-src/cdp-client.mjs           回环 CDP 客户端（stderr 日志，零 console.log）
+src/cdp-client.mjs           回环 CDP 客户端（close 监听/健康检查，stderr 日志，零 console.log）
 src/core/errors.mjs          错误码与统一信封
 src/core/site-registry.mjs   五站点注册表与类目/关键词/搜索 URL/SKU 统一解析
 src/core/browser-manager.mjs 隔离 Chrome（端口 9333）与 CDP 解析
-src/core/noon-session.mjs    多站会话、FIFO 串行锁、限频与同源 fetch
-src/core/noon-api.mjs        类目/搜索/联想（含长短语回退）/详情/评论原子接口
-src/core/analytics.mjs       去广告去重、品牌归一、分位数、市场格局、新品黑马
+src/core/noon-session.mjs    多站会话、FIFO 串行锁、限频、自动重连与同源 fetch
+src/core/noon-api.mjs        类目/搜索/联想/详情（含券后价）/评论原子接口
+src/core/analytics.mjs       去广告去重、多报价透明化、本地排序、品牌归一、市场格局、新品黑马
 src/core/snapshot-store.mjs  node:sqlite WAL 时序快照库
 src/core/exporters.mjs       JSON 信封 / UTF-8 BOM CSV / XLSX（自动 Meta 表）
 .agents/skills/noon-research/SKILL.md
 plugin/noon-research/*
 examples/mcp_config.json
 tests/offline.test.mjs       一期 20 项离线测试
-tests/toolkit.test.mjs       二期 + v1.1 + v1.2 全套离线单元测试
+tests/toolkit.test.mjs       二期 + v1.1 + v1.2 + v1.3 全套离线单元测试
 ```

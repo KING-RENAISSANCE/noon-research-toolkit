@@ -35,7 +35,7 @@ import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.2.0';
+let packageVersion = '1.3.0';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -53,7 +53,9 @@ Usage:
        [--price-drop 7_days|30_days|365_days] [--brand <b>] [--partner <p>]
        [--title-include <regex>] [--title-exclude <regex>]
        [--sweep-sorts] [--sorts popularity,price_asc,price_desc,new_arrivals]
-       [--exclude-ads] [--dedupe] [--format json|csv|xlsx] [--out <file>]
+       [--exclude-ads] [--dedupe] [--keep-offers]
+       [--rank-by rating_count|rating_value|bsr|effective_price_asc|effective_price_desc|discount_pct] [--top <n>]
+       [--format json|csv|xlsx] [--out <file>]
   noon search <query-or-search-url> [same filters/export flags as category]
   noon suggest <query> [--site uae-en] [--no-fallback]
   noon pdp <sku> [--site uae-en] [--fast|--ssr|--no-carousels] [--mode auto|api|ssr]
@@ -67,6 +69,7 @@ Usage:
   noon new-winners [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
        [--window 30_days] [--min-rating 0] [--limit 25] [--title-include <regex>] [--title-exclude <regex>]
   noon snapshot save [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en] [--pages 1..10] [--db <sqlite>]
+       [--replace-today] [--keep-offers] [--rank-by <metric>] [--top <n>]
   noon snapshot list [--site <site>] [--target <target>] [--query <keyword>] [--keyword <keyword>]
        [--source-type category|search] [--limit 20] [--db <sqlite>] [--format json|csv|xlsx] [--out <file>]
   noon snapshot diff [--from <runId>] [--to <runId>] [--site <site>] [--target <target>]
@@ -103,6 +106,10 @@ const PARSE_OPTIONS = {
   partner: { type: 'string' },
   'exclude-ads': { type: 'boolean' },
   dedupe: { type: 'boolean' },
+  'keep-offers': { type: 'boolean' },
+  'rank-by': { type: 'string' },
+  top: { type: 'string' },
+  'replace-today': { type: 'boolean' },
   window: { type: 'string' },
   ratings: { type: 'string' },
   verified: { type: 'boolean' },
@@ -222,6 +229,14 @@ function makeMeta(command, result, opts, extra = {}) {
     sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
+    multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
+    hitsPerPageObserved: result?.hitsPerPageObserved ?? null,
+    keepOffers: result?.keepOffers ?? false,
+    savedRowCount: result?.savedRowCount ?? null,
+    savedAdCount: result?.savedAdCount ?? null,
+    fetchedRawRowCount: result?.fetchedRawRowCount ?? null,
+    fetchedAdCount: result?.fetchedAdCount ?? null,
+    fetchedAdSharePct: result?.fetchedAdSharePct ?? null,
     savedTo: extra.savedTo ?? null,
   };
 }
@@ -276,6 +291,9 @@ function getCatalogOptions(opts, positionalSlug, siteKey) {
     partner: opts.partner,
     excludeAds: Boolean(opts['exclude-ads']),
     dedupe: Boolean(opts.dedupe),
+    keepOffers: Boolean(opts['keep-offers']),
+    rankBy: opts['rank-by'],
+    top: parseNumberOption(opts.top, 'top'),
     titleInclude: opts['title-include'],
     titleExclude: opts['title-exclude'],
     sweepSorts: Boolean(opts['sweep-sorts']),
@@ -494,6 +512,7 @@ async function runCommand(opts, positionals) {
             pagesFetched: catalog.pagesFetched,
             items: catalog.items,
             capturedAtUtc: catalog.capturedAtUtc,
+            replaceSameDay: Boolean(opts['replace-today']),
           });
           return {
             ...saved,
@@ -507,6 +526,16 @@ async function runCommand(opts, positionals) {
             pagesFetched: catalog.pagesFetched,
             rawRowCount: catalog.rawRowCount,
             adCount: catalog.adCount,
+            savedRowCount: saved.rowCount,
+            savedAdCount: saved.adCount,
+            fetchedRawRowCount: catalog.rawRowCount,
+            fetchedAdCount: catalog.adCount,
+            fetchedAdSharePct: catalog.adSharePct,
+            keepOffers: catalog.keepOffers,
+            multiOfferSkuCount: catalog.multiOfferSkuCount,
+            hitsPerPageObserved: catalog.hitsPerPageObserved,
+            rankBy: catalog.rankBy,
+            top: catalog.top,
             organicRawCount: catalog.organicRawCount,
             adSharePct: catalog.adSharePct,
             pagesCapped: catalog.pagesCapped,
@@ -760,6 +789,9 @@ async function runCommand(opts, positionals) {
         pagesCapped: catalog.pagesCapped,
         filteredOutCount: catalog.filteredOutCount,
         titleMatchSharePct: catalog.titleMatchSharePct,
+        keepOffers: catalog.keepOffers,
+        multiOfferSkuCount: catalog.multiOfferSkuCount,
+        hitsPerPageObserved: catalog.hitsPerPageObserved,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -811,6 +843,9 @@ async function runCommand(opts, positionals) {
         organicRawCount: catalog.organicRawCount,
         adSharePct: catalog.adSharePct,
         fulfillment: catalog.fulfillment,
+        keepOffers: catalog.keepOffers,
+        multiOfferSkuCount: catalog.multiOfferSkuCount,
+        hitsPerPageObserved: catalog.hitsPerPageObserved,
       };
     });
     const exported = await maybeExport(opts, result, result.winners, 'NewWinners', {

@@ -19,6 +19,8 @@ import {
   applyCanonicalBrands,
   annotateSharedReviewPools,
   productKey,
+  annotateOfferCoverage,
+  rankAndLimitProducts,
 } from './analytics.mjs';
 
 export const SLIM_PRODUCT_COLUMNS = Object.freeze([
@@ -32,6 +34,8 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'catalog_sku',
   'sku_config',
   'offer_code',
+  'offer_count_in_listing',
+  'seen_offer_codes',
   'brand',
   'brand_canonical',
   'brand_source',
@@ -57,13 +61,16 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'is_bestseller',
   'stock',
   'low_stock_nudge',
+  'low_stock_nudge_value',
   'is_selling_fast',
+  'lowest_price_window',
   'seller_name',
   'seller_rating',
   'seller_positive_pct',
   'seller_rating_count',
   'deal_tag',
   'badges_or_nudges',
+  'nudges_structured',
   'plp_specifications',
   'product_url',
   'image_url',
@@ -276,6 +283,63 @@ function extractLowStockNudge(hit) {
   return null;
 }
 
+export function extractLowStockNudgeValue(hit, lowStockNudge) {
+  const source = isPlainObject(hit) ? hit : {};
+  const explicit = toNumberOrNull(
+    source.low_stock_nudge_value ?? source.lowStockNudgeValue,
+  );
+  if (explicit !== null) return explicit;
+  const nudgeText =
+    typeof lowStockNudge === 'string' && lowStockNudge
+      ? lowStockNudge
+      : extractLowStockNudge(source);
+  if (typeof nudgeText === 'string' && nudgeText) {
+    const match = nudgeText.match(/only\s+(\d+)\s+left|last\s+(\d+)/i);
+    if (match) {
+      const parsed = Number.parseInt(match[1] ?? match[2], 10);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
+}
+
+export function extractLowestPriceWindow(hit) {
+  const source = isPlainObject(hit) ? hit : {};
+  if (!Array.isArray(source.nudges)) return null;
+  for (const nudge of source.nudges) {
+    const code = isPlainObject(nudge)
+      ? String(nudge.code ?? nudge.type ?? '').trim().toLowerCase()
+      : '';
+    const text = typeof nudge === 'string' ? nudge : nudge?.text;
+    const isPriceNudge =
+      code === 'price' || (typeof text === 'string' && /lowest\s+price\s+in/i.test(text));
+    if (!isPriceNudge || typeof text !== 'string' || !text) continue;
+    if (/\b7\s*days?\b/i.test(text)) return '7_days';
+    if (/\b30\s*days?\b/i.test(text)) return '30_days';
+    if (/\byear\b|\b365\s*days?\b/i.test(text)) return '365_days';
+  }
+  return null;
+}
+
+export function normalizeStructuredNudges(hit) {
+  const source = isPlainObject(hit) ? hit : {};
+  if (!Array.isArray(source.nudges) || source.nudges.length === 0) return null;
+  const out = [];
+  for (const nudge of source.nudges) {
+    const code =
+      nudge && typeof nudge === 'object' && !Array.isArray(nudge)
+        ? nudge.code ?? nudge.type ?? null
+        : null;
+    const rawText = typeof nudge === 'string' ? nudge : nudge?.text;
+    const text = rawText === undefined || rawText === null ? null : stripHtml(rawText);
+    if ((code === null || code === undefined || code === '') && (text === null || text === '')) {
+      continue;
+    }
+    out.push({ code: code ?? null, text: text ?? null });
+  }
+  return out;
+}
+
 function buildBadgesOrNudges(hit, dealTag, lowStockNudge) {
   const parts = [];
   const push = (value) => {
@@ -339,6 +403,9 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
   const bsr = parseBsrInfo(source);
   const stock = toNumberOrNull(firstDefined(source, ['stock', 'stock_quantity', 'inventory']));
   const lowStockNudge = extractLowStockNudge(source);
+  const lowStockNudgeValue = extractLowStockNudgeValue(source, lowStockNudge);
+  const lowestPriceWindow = extractLowestPriceWindow(source);
+  const nudgesStructured = normalizeStructuredNudges(source);
   const dealTag = isPlainObject(source.deal_tag)
     ? source.deal_tag.text || null
     : source.deal_tag || null;
@@ -377,6 +444,7 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
   const plpSpecifications = normalizePlpSpecifications(source.plp_specifications);
   const sellingFast = isSellingFastHit(source);
 
+  const offerCode = source.offer_code ?? source.offerCode ?? null;
   const row = {
     captured_at_utc: capturedAtUtc || new Date().toISOString(),
     site: siteConfig.site,
@@ -387,7 +455,9 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     sku,
     catalog_sku: catalogSku,
     sku_config: source.sku_config ?? null,
-    offer_code: source.offer_code ?? source.offerCode ?? null,
+    offer_code: offerCode,
+    offer_count_in_listing: 1,
+    seen_offer_codes: offerCode ? String(offerCode) : null,
     brand: source.brand ?? null,
     brand_canonical: rawBrand || null,
     brand_source: brandSource,
@@ -413,13 +483,16 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     is_bestseller: Boolean(source.is_bestseller ?? source.isBestseller),
     stock,
     low_stock_nudge: lowStockNudge,
+    low_stock_nudge_value: lowStockNudgeValue,
     is_selling_fast: sellingFast,
+    lowest_price_window: lowestPriceWindow,
     seller_name: sellerName,
     seller_rating: sellerRating,
     seller_positive_pct: sellerPositivePct,
     seller_rating_count: sellerRatingCount,
     deal_tag: dealTag,
     badges_or_nudges: buildBadgesOrNudges(source, dealTag, lowStockNudge),
+    nudges_structured: nudgesStructured,
     plp_specifications: plpSpecifications,
     product_url: buildProductUrl(source, siteConfig, sku),
     image_url: source.image_url || source.imageUrl || (Array.isArray(source.image_urls) ? source.image_urls[0] : null) || null,
@@ -764,6 +837,10 @@ async function collectCatalog(session, options, isSearch) {
   const titleExcludeRe = hasTitleExclude
     ? compileTitleRegex(options.titleExclude, '--title-exclude')
     : null;
+  const rankBy = options.rankBy;
+  const top = options.top;
+  // Validate local ranking/top options before any network fetch.
+  rankAndLimitProducts([], { rankBy, top });
   const capturedAtUtc = new Date().toISOString();
   const sortsProvided =
     options.sorts !== undefined &&
@@ -784,6 +861,7 @@ async function collectCatalog(session, options, isSearch) {
   let nbHits = null;
   let nbPages = null;
   let hitsPerPage = null;
+  const hitsPerPageObserved = [];
   let firstPageHitCount = 0;
   let pagesFetched = 0;
   const perSliceStats = [];
@@ -821,6 +899,7 @@ async function collectCatalog(session, options, isSearch) {
       pagesFetched += 1;
       slicePagesFetched += 1;
       const hits = extractHits(payload);
+      hitsPerPageObserved.push(hits.length);
       const pagination = extractPagination(payload);
       if (pagination.nbHits !== null) {
         sliceNbHits = pagination.nbHits;
@@ -894,12 +973,18 @@ async function collectCatalog(session, options, isSearch) {
 
   const shouldDedupe = Boolean(options.dedupe);
   const shouldExcludeAds = Boolean(options.excludeAds);
+  const shouldKeepOffers = Boolean(options.keepOffers);
   let items = rawItems;
   let duplicateCount = 0;
-  if (sweepSorts || shouldDedupe || shouldExcludeAds) {
-    const result = dedupeProducts(rawItems, { excludeAds: shouldExcludeAds });
+  let multiOfferSkuCount = 0;
+  if (sweepSorts || shouldDedupe || shouldExcludeAds || shouldKeepOffers) {
+    const result = dedupeProducts(rawItems, {
+      excludeAds: shouldExcludeAds,
+      keepOffers: shouldKeepOffers,
+    });
     items = result.items;
     duplicateCount = result.duplicateCount;
+    multiOfferSkuCount = result.multiOfferSkuCount;
     if (sweepSorts) {
       for (const item of items) {
         const key = skuKeyOf(item);
@@ -907,6 +992,9 @@ async function collectCatalog(session, options, isSearch) {
         item.matched_sorts = matched && matched.size ? Array.from(matched).join(',') : null;
       }
     }
+  } else {
+    const coverage = annotateOfferCoverage(rawItems, { excludeAds: shouldExcludeAds });
+    multiOfferSkuCount = coverage.multiOfferSkuCount;
   }
   const preFilterCount = items.length;
   if (titleIncludeRe || titleExcludeRe) {
@@ -922,6 +1010,12 @@ async function collectCatalog(session, options, isSearch) {
     (titleIncludeRe || titleExcludeRe) && preFilterCount > 0
       ? Math.round((items.length / preFilterCount) * 10000) / 100
       : null;
+  if (
+    (rankBy !== undefined && rankBy !== null) ||
+    (top !== undefined && top !== null)
+  ) {
+    items = rankAndLimitProducts(items, { rankBy, top }).items;
+  }
   const uniqueSkuCount = new Set(items.map((item) => item.sku || item.offer_code).filter(Boolean)).size;
   const sharedPoolStats = annotateSharedReviewPools(items);
   const coveragePct =
@@ -969,6 +1063,11 @@ async function collectCatalog(session, options, isSearch) {
     duplicateCount,
     excludeAds: shouldExcludeAds,
     dedupe: shouldDedupe,
+    keepOffers: shouldKeepOffers,
+    multiOfferSkuCount,
+    hitsPerPageObserved,
+    rankBy: rankBy ?? null,
+    top: top ?? null,
     fulfillment: options.fulfillment ?? 'all',
     coveragePct,
     coverageNote,
@@ -986,6 +1085,8 @@ async function collectCatalog(session, options, isSearch) {
       partner: options.partner || null,
       titleInclude: options.titleInclude || null,
       titleExclude: options.titleExclude || null,
+      rankBy: rankBy ?? null,
+      top: top ?? null,
     },
   };
 }
@@ -1330,6 +1431,145 @@ function extractApiImages(product) {
   return [];
 }
 
+export function parseConditionalCouponOffer(discountTags, effectivePrice) {
+  const rawList = Array.isArray(discountTags)
+    ? discountTags
+    : discountTags && typeof discountTags === 'object'
+      ? [discountTags]
+      : typeof discountTags === 'string' && discountTags.trim()
+        ? [{ code: discountTags.trim() }]
+        : [];
+  const normalizedTags = [];
+  for (const raw of rawList) {
+    if (!isPlainObject(raw) && typeof raw !== 'string') continue;
+    const source = typeof raw === 'string' ? { title: raw } : raw;
+    const codeRaw =
+      source.code ??
+      source.discount_tag_code ??
+      source.discount_code ??
+      source.coupon_code ??
+      source.tag_code ??
+      null;
+    const code =
+      codeRaw === null || codeRaw === undefined || String(codeRaw).trim() === ''
+        ? null
+        : String(codeRaw).trim();
+    const title = stripHtml(
+      source.title ?? source.discount_tag_title ?? source.name ?? null,
+    );
+    const detail = stripHtml(
+      source.detail ??
+        source.discount_tag_detail ??
+        source.description ??
+        source.tag_detail ??
+        null,
+    );
+    const termsRaw = source.terms ?? source.discount_tag_terms ?? source.term ?? null;
+    let terms = null;
+    if (Array.isArray(termsRaw)) {
+      const cleaned = termsRaw
+        .map((item) =>
+          stripHtml(
+            typeof item === 'string'
+              ? item
+              : item === null || item === undefined
+                ? null
+                : String(item),
+          ),
+        )
+        .filter((item) => typeof item === 'string' && item.length > 0);
+      terms = cleaned.length ? cleaned : null;
+    } else if (typeof termsRaw === 'string' && termsRaw.trim()) {
+      terms = stripHtml(termsRaw);
+    } else if (termsRaw !== null && termsRaw !== undefined) {
+      terms = stripHtml(String(termsRaw));
+    }
+    const autoApplied = Boolean(
+      source.autoApplied ??
+        source.auto_applied ??
+        source.discount_tag_autoapplied ??
+        source.autoApply ??
+        false,
+    );
+    const urlRaw =
+      source.url ??
+      source.discount_canonical_url ??
+      source.discount_url ??
+      source.canonical_url ??
+      source.link ??
+      null;
+    const url = typeof urlRaw === 'string' && urlRaw.trim() ? urlRaw.trim() : null;
+    if (!code && !title && !detail && !terms && !url) continue;
+    normalizedTags.push({ code, title, detail, terms, autoApplied, url });
+  }
+  const allCouponCodes = [];
+  for (const tag of normalizedTags) {
+    if (tag.code && !allCouponCodes.includes(tag.code)) allCouponCodes.push(tag.code);
+  }
+  let bestPriceWithOffers = null;
+  const basePrice = toNumberOrNull(effectivePrice);
+  for (const tag of normalizedTags) {
+    const pctSource = [tag.detail, tag.title]
+      .filter((value) => typeof value === 'string' && value)
+      .join(' ');
+    const pctMatch = pctSource.match(/(\d+(?:\.\d+)?)\s*%/i);
+    if (!pctMatch) continue;
+    const discountPct = Number(pctMatch[1]);
+    if (!Number.isFinite(discountPct) || discountPct <= 0) continue;
+    const termsText = Array.isArray(tag.terms)
+      ? tag.terms.join(' ')
+      : typeof tag.terms === 'string'
+        ? tag.terms
+        : '';
+    const combined = `${tag.detail || ''} ${termsText}`;
+    const capMatch = combined.match(
+      /up\s+to\s+(?:[A-Z]{3}\s*)?(\d+(?:\.\d+)?)|max\.?[\s\v]*(?:cashback|discount|off)?[\s\v]*(?:is\s*)?(?:[A-Z]{3}\s*)?(\d+(?:\.\d+)?)/i,
+    );
+    let capAmount = null;
+    if (capMatch) {
+      const rawCap = capMatch[1] ?? capMatch[2];
+      const parsedCap = rawCap !== undefined && rawCap !== null ? Number(rawCap) : NaN;
+      if (Number.isFinite(parsedCap)) capAmount = parsedCap;
+    }
+    const minMatch = combined.match(
+      /(?:order\s+value\s+of|minimum\s+(?:order|spend)\s*(?:of)?)\s*(?:[A-Z]{3}\s*)?(\d+(?:\.\d+)?)/i,
+    );
+    let minOrderAmount = null;
+    if (minMatch) {
+      const parsedMin = Number(minMatch[1]);
+      if (Number.isFinite(parsedMin)) minOrderAmount = parsedMin;
+    }
+    if (
+      basePrice !== null &&
+      basePrice > 0 &&
+      (minOrderAmount === null || basePrice >= minOrderAmount)
+    ) {
+      const rawSave = basePrice * (discountPct / 100);
+      const save =
+        Math.round((capAmount !== null ? Math.min(rawSave, capAmount) : rawSave) * 100) / 100;
+      const price = Math.round((basePrice - save) * 100) / 100;
+      bestPriceWithOffers = {
+        price,
+        save,
+        couponCode: tag.code,
+        title: tag.title,
+        detail: tag.detail,
+        terms: tag.terms,
+        minOrderAmount,
+        capAmount,
+        conditional: true,
+        source: 'v3_discount_tags_estimated',
+      };
+      break;
+    }
+  }
+  return {
+    discountTags: normalizedTags,
+    allCouponCodes,
+    bestPriceWithOffers,
+  };
+}
+
 export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {}) {
   const p = isPlainObject(payload?.product) ? payload.product : null;
   if (!p) return null;
@@ -1343,25 +1583,36 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
     }
   }
   const allOffers = [];
+  const offerPairs = [];
   if (Array.isArray(p.variants)) {
     for (const variant of p.variants) {
       if (!isPlainObject(variant)) continue;
       const offers = Array.isArray(variant.offers) ? variant.offers : [];
       for (const offer of offers) {
-        allOffers.push(normalizeApiOffer(offer, variant, p));
+        const normalizedOffer = normalizeApiOffer(offer, variant, p);
+        allOffers.push(normalizedOffer);
+        offerPairs.push({
+          raw: isPlainObject(offer) ? offer : {},
+          normalized: normalizedOffer,
+        });
       }
     }
   }
-  let primaryOffer =
-    allOffers.find(
-      (offer) =>
-        offer.offer_code &&
+  const primaryPair =
+    offerPairs.find(
+      (pair) =>
+        pair.normalized.offer_code &&
         p.offer_code !== undefined &&
         p.offer_code !== null &&
-        String(offer.offer_code) === String(p.offer_code),
+        String(pair.normalized.offer_code) === String(p.offer_code),
     ) ||
-    allOffers[0] ||
-    {};
+    offerPairs[0] ||
+    null;
+  const primaryOffer = primaryPair ? primaryPair.normalized : {};
+  const primaryOfferRaw =
+    primaryPair && isPlainObject(primaryPair.raw) && Object.keys(primaryPair.raw).length
+      ? primaryPair.raw
+      : p;
   const offerPrices = allOffers
     .map((offer) => offer.effective_price)
     .filter((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))
@@ -1400,6 +1651,62 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
   const primarySalePrice = primaryOffer.sale_price ?? null;
   const primaryEffectivePrice =
     primaryOffer.effective_price ?? primarySalePrice ?? primaryPrice ?? null;
+  const extractRawDiscountTags = (source) => {
+    if (!isPlainObject(source)) return [];
+    if (Array.isArray(source.discount_tags) && source.discount_tags.length) {
+      return source.discount_tags;
+    }
+    if (isPlainObject(source.discount_tags)) return [source.discount_tags];
+    if (
+      source.discount_tag_code ||
+      source.discount_tag_title ||
+      source.discount_tag_detail ||
+      source.discount_tag_terms
+    ) {
+      return [
+        {
+          code: source.discount_tag_code,
+          title: source.discount_tag_title,
+          detail: source.discount_tag_detail,
+          terms: source.discount_tag_terms,
+          url: source.discount_canonical_url ?? source.discount_url ?? null,
+        },
+      ];
+    }
+    return [];
+  };
+  let rawDiscountTags = extractRawDiscountTags(primaryOfferRaw);
+  if (!rawDiscountTags.length && primaryOfferRaw !== p) {
+    rawDiscountTags = extractRawDiscountTags(p);
+  }
+  const { discountTags, allCouponCodes, bestPriceWithOffers } =
+    parseConditionalCouponOffer(rawDiscountTags, primaryEffectivePrice);
+  const rawPaymentOffers = Array.isArray(primaryOfferRaw.payment_offers)
+    ? primaryOfferRaw.payment_offers
+    : primaryOfferRaw.payment_offers?.items ??
+      (Array.isArray(p.payment_offers) ? p.payment_offers : p.payment_offers?.items) ??
+      [];
+  const paymentOffers = Array.isArray(rawPaymentOffers)
+    ? rawPaymentOffers
+        .filter((item) => isPlainObject(item))
+        .map((item) => ({
+          name: item.name ?? null,
+          message: stripHtml(item.message),
+        }))
+    : [];
+  const rawCobrand =
+    primaryOfferRaw.cobrand_cashback_data ?? p.cobrand_cashback_data ?? null;
+  let cobrandCashback = null;
+  if (isPlainObject(rawCobrand)) {
+    const cleanedCobrand = {};
+    for (const [key, value] of Object.entries(rawCobrand)) {
+      const message = isPlainObject(value) ? stripHtml(value.message) : stripHtml(value);
+      if (message !== null && message !== undefined && message !== '') {
+        cleanedCobrand[key] = message;
+      }
+    }
+    cobrandCashback = Object.keys(cleanedCobrand).length ? cleanedCobrand : null;
+  }
   return {
     dataSource: 'catalog_v3_pdp_api',
     site: config.site,
@@ -1454,6 +1761,11 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
     earliestReviewDate: null,
     carousels: emptyCarousels(),
     dealExpires: [],
+    discountTags,
+    allCouponCodes,
+    bestPriceWithOffers,
+    paymentOffers,
+    cobrandCashback,
     capturedNetworkCount: 1,
   };
 }
@@ -1599,6 +1911,28 @@ export async function fetchPdp(
     dealExpires = carouselResult.dealExpires;
   }
 
+  const bestPriceDom =
+    snapshot.bestPriceDom && typeof snapshot.bestPriceDom === 'object'
+      ? snapshot.bestPriceDom
+      : null;
+  const allCouponCodes = Array.isArray(bestPriceDom?.allCouponCodes)
+    ? bestPriceDom.allCouponCodes.filter((code) => typeof code === 'string' && code)
+    : Array.isArray(snapshot.allCouponCodes)
+      ? snapshot.allCouponCodes.filter((code) => typeof code === 'string' && code)
+      : [];
+  let bestPriceWithOffers = null;
+  const domPrice = bestPriceDom ? toNumberOrNull(bestPriceDom.price) : null;
+  if (domPrice !== null && domPrice > 0) {
+    bestPriceWithOffers = {
+      price: domPrice,
+      save: bestPriceDom.save ?? null,
+      couponCode: bestPriceDom.couponCode ?? null,
+      note: bestPriceDom.note ?? null,
+      conditional: true,
+      source: 'pdp_dom_best_price_v2',
+    };
+  }
+
   return {
     dataSource: 'pdp_ssr_ldjson',
     site: siteConfig.site,
@@ -1654,6 +1988,11 @@ export async function fetchPdp(
     earliestReviewDate,
     carousels,
     dealExpires,
+    discountTags: [],
+    allCouponCodes,
+    bestPriceWithOffers,
+    paymentOffers: [],
+    cobrandCashback: null,
     capturedNetworkCount: Array.isArray(snapshot.capturedNetworkJson)
       ? snapshot.capturedNetworkJson.length
       : 0,
@@ -1837,6 +2176,11 @@ function flattenPdpForBatch(pdp, siteConfig) {
     }
   }
   if (!sellerNames.length && offers.seller) sellerNames.push(offers.seller);
+  const bestPriceWithOffers =
+    isPlainObject(pdp.bestPriceWithOffers) ? pdp.bestPriceWithOffers : null;
+  const allCouponCodes = Array.isArray(pdp.allCouponCodes)
+    ? pdp.allCouponCodes.filter((code) => typeof code === 'string' && code)
+    : [];
   const row = {
     sku,
     site: pdp.site || siteConfig?.site || null,
@@ -1860,6 +2204,13 @@ function flattenPdpForBatch(pdp, siteConfig) {
     all_sellers: sellerNames.join('; '),
     rating_value: pdp.rating?.value ?? null,
     rating_count: pdp.rating?.count ?? null,
+    best_price_with_offers: bestPriceWithOffers?.price ?? null,
+    best_price_save: bestPriceWithOffers?.save ?? null,
+    best_price_coupon_code: bestPriceWithOffers?.couponCode ?? null,
+    best_price_conditional: bestPriceWithOffers
+      ? Boolean(bestPriceWithOffers.conditional ?? true)
+      : null,
+    all_coupon_codes: allCouponCodes.length ? allCouponCodes.join('; ') : null,
     earliest_review_date: pdp.earliestReviewDate ?? null,
     spec_count: Object.keys(specifications).length,
     specifications_json: JSON.stringify(specifications),

@@ -1,6 +1,8 @@
 // Market analytics: ad-aware dedupe, quantiles, category market summary and new-winners ranking.
 // Pure functions only: never console.log.
 
+import { ERROR_CODES, NoonToolError } from './errors.mjs';
+
 function toFiniteNumber(value) {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
   if (typeof value === 'string' && value.trim() !== '') {
@@ -301,32 +303,80 @@ export function annotateSharedReviewPools(items, { minRatingCount = 5 } = {}) {
   };
 }
 
-export function dedupeProducts(items, { excludeAds = false } = {}) {
+function buildOfferCodeIndex(items) {
+  const offerCodesBySku = new Map();
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const skuKey = productKey(item);
+    if (!skuKey) continue;
+    const rawCode = item.offer_code;
+    if (rawCode === null || rawCode === undefined) continue;
+    const code = String(rawCode).trim();
+    if (!code) continue;
+    if (!offerCodesBySku.has(skuKey)) offerCodesBySku.set(skuKey, new Set());
+    offerCodesBySku.get(skuKey).add(code);
+  }
+  let multiOfferSkuCount = 0;
+  for (const codes of offerCodesBySku.values()) {
+    if (codes.size >= 2) multiOfferSkuCount += 1;
+  }
+  return { offerCodesBySku, multiOfferSkuCount };
+}
+
+function annotateOfferCoverageForItem(item, offerCodesBySku) {
+  if (!item || typeof item !== 'object') return;
+  const skuKey = productKey(item);
+  const codes = skuKey ? offerCodesBySku.get(skuKey) : null;
+  item.offer_count_in_listing = Math.max(1, codes?.size || 1);
+  item.seen_offer_codes = codes?.size
+    ? Array.from(codes).join(',')
+    : item.offer_code || null;
+}
+
+export function annotateOfferCoverage(items, { excludeAds = false } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const working = excludeAds ? list.filter((item) => !item?.is_sponsored) : list;
+  const { offerCodesBySku, multiOfferSkuCount } = buildOfferCodeIndex(working);
+  for (const item of working) {
+    annotateOfferCoverageForItem(item, offerCodesBySku);
+  }
+  return { multiOfferSkuCount };
+}
+
+export function dedupeProducts(items, { excludeAds = false, keepOffers = false } = {}) {
   const list = Array.isArray(items) ? items : [];
   const rawCount = list.length;
   const adCount = list.filter((item) => Boolean(item?.is_sponsored)).length;
   const working = excludeAds ? list.filter((item) => !item?.is_sponsored) : list;
+  const { offerCodesBySku, multiOfferSkuCount } = buildOfferCodeIndex(working);
   const out = [];
   const indexByKey = new Map();
   let duplicateCount = 0;
   for (const item of working) {
-    const key = productKey(item);
-    if (!key) {
+    const skuKey = productKey(item);
+    if (!skuKey) {
+      annotateOfferCoverageForItem(item, offerCodesBySku);
       out.push(item);
       continue;
     }
-    if (!indexByKey.has(key)) {
-      indexByKey.set(key, out.length);
+    const dedupeKey = keepOffers ? `${skuKey}::${item?.offer_code || ''}` : skuKey;
+    if (!indexByKey.has(dedupeKey)) {
+      indexByKey.set(dedupeKey, out.length);
+      annotateOfferCoverageForItem(item, offerCodesBySku);
       out.push(item);
     } else {
       duplicateCount += 1;
-      const idx = indexByKey.get(key);
+      const idx = indexByKey.get(dedupeKey);
       const existing = out[idx];
       // When ads are kept, prefer the organic listing for duplicate SKUs.
       if (existing && existing.is_sponsored && item && !item.is_sponsored) {
+        annotateOfferCoverageForItem(item, offerCodesBySku);
         out[idx] = item;
       }
     }
+  }
+  for (const item of out) {
+    annotateOfferCoverageForItem(item, offerCodesBySku);
   }
   return {
     items: out,
@@ -334,6 +384,96 @@ export function dedupeProducts(items, { excludeAds = false } = {}) {
     adCount,
     duplicateCount,
     uniqueSkuCount: out.length,
+    multiOfferSkuCount,
+  };
+}
+
+export const RANK_BY_OPTIONS = Object.freeze([
+  'rating_count',
+  'rating_value',
+  'bsr',
+  'effective_price_asc',
+  'effective_price_desc',
+  'discount_pct',
+]);
+
+function rankMetricValue(item, rankBy) {
+  if (!item || typeof item !== 'object') return null;
+  switch (rankBy) {
+    case 'rating_count':
+      return toFiniteNumber(item.rating_count);
+    case 'rating_value':
+      return toFiniteNumber(item.rating_value);
+    case 'bsr':
+      return toFiniteNumber(item.bsr_numeric);
+    case 'effective_price_asc':
+    case 'effective_price_desc':
+      return effectivePrice(item);
+    case 'discount_pct':
+      return toFiniteNumber(item.discount_pct);
+    default:
+      return null;
+  }
+}
+
+function compareNullableNumber(a, b, direction) {
+  const aNull = a === null || a === undefined;
+  const bNull = b === null || b === undefined;
+  if (aNull && bNull) return 0;
+  if (aNull) return 1;
+  if (bNull) return -1;
+  return direction === 'desc' ? b - a : a - b;
+}
+
+export function rankAndLimitProducts(items, { rankBy, top } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const hasRankBy = rankBy !== undefined && rankBy !== null;
+  if (hasRankBy && !RANK_BY_OPTIONS.includes(rankBy)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid rankBy "${rankBy}". Use one of: ${RANK_BY_OPTIONS.join(', ')}.`,
+      `Pass --rank-by with one of: ${RANK_BY_OPTIONS.join(', ')}.`,
+    );
+  }
+  let topNum = null;
+  if (top !== undefined && top !== null) {
+    topNum = Number(top);
+    if (!Number.isInteger(topNum) || topNum < 1) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Invalid top value "${top}". Must be a positive integer.`,
+        'Pass --top <positive integer>.',
+      );
+    }
+  }
+  const out = [...list];
+  if (hasRankBy) {
+    const direction = rankBy === 'bsr' || rankBy === 'effective_price_asc' ? 'asc' : 'desc';
+    out.sort((a, b) => {
+      const primary = compareNullableNumber(
+        rankMetricValue(a, rankBy),
+        rankMetricValue(b, rankBy),
+        direction,
+      );
+      if (primary !== 0) return primary;
+      const ratingCount = compareNullableNumber(
+        toFiniteNumber(a?.rating_count),
+        toFiniteNumber(b?.rating_count),
+        'desc',
+      );
+      if (ratingCount !== 0) return ratingCount;
+      const bsr = compareNullableNumber(
+        toFiniteNumber(a?.bsr_numeric),
+        toFiniteNumber(b?.bsr_numeric),
+        'asc',
+      );
+      if (bsr !== 0) return bsr;
+      return String(a?.sku ?? '').localeCompare(String(b?.sku ?? ''));
+    });
+  }
+  return {
+    items: topNum !== null ? out.slice(0, topNum) : out,
+    preTopCount: list.length,
   };
 }
 

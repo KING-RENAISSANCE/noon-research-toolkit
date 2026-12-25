@@ -29,7 +29,8 @@ import {
   getManagedBrowserStatus,
   resolveOrLaunchCdp,
 } from '../src/core/browser-manager.mjs';
-import { NoonSession } from '../src/core/noon-session.mjs';
+import { CdpClient } from '../src/cdp-client.mjs';
+import { NoonSession, isCdpDisconnectError } from '../src/core/noon-session.mjs';
 import {
   SLIM_PRODUCT_COLUMNS,
   parseBsrInfo,
@@ -47,6 +48,10 @@ import {
   normalizePdpApiResponse,
   parseBatchSkuInputs,
   fetchPdpBatch,
+  parseConditionalCouponOffer,
+  extractLowStockNudgeValue,
+  extractLowestPriceWindow,
+  normalizeStructuredNudges,
 } from '../src/core/noon-api.mjs';
 import {
   canonicalizeBrandLabel,
@@ -56,6 +61,8 @@ import {
   computeQuantiles,
   computeMarketSummary,
   findNewWinners,
+  RANK_BY_OPTIONS,
+  rankAndLimitProducts,
 } from '../src/core/analytics.mjs';
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
@@ -1164,12 +1171,16 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.equal(helpEnvelope.ok, true);
   assert.ok(helpEnvelope.data.usage.includes('noon'));
   assert.ok(helpEnvelope.data.usage.includes('snapshot'));
+  assert.ok(helpEnvelope.data.usage.includes('--keep-offers'));
+  assert.ok(helpEnvelope.data.usage.includes('--rank-by'));
+  assert.ok(helpEnvelope.data.usage.includes('--top'));
+  assert.ok(helpEnvelope.data.usage.includes('--replace-today'));
 
   const version = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon.mjs'), '--version']);
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.2.0');
+  assert.equal(versionEnvelope.data.version, '1.3.0');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1295,7 +1306,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
-  assert.equal(init.result.serverInfo.version, '1.2.0');
+  assert.equal(init.result.serverInfo.version, '1.3.0');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1334,6 +1345,9 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.ok(propsOf('noon_search').titleExclude, 'noon_search must expose titleExclude');
   assert.ok(propsOf('noon_search').sweepSorts, 'noon_search must expose sweepSorts');
   assert.ok(propsOf('noon_search').sorts, 'noon_search must expose sorts');
+  assert.ok(propsOf('noon_search').keepOffers, 'noon_search must expose keepOffers');
+  assert.ok(propsOf('noon_search').rankBy, 'noon_search must expose rankBy');
+  assert.ok(propsOf('noon_search').top, 'noon_search must expose top');
   assert.ok(propsOf('noon_pdp').mode, 'noon_pdp must expose mode');
   assert.ok(propsOf('noon_pdp').withCarousels, 'noon_pdp must expose withCarousels');
   assert.ok(propsOf('noon_pdp_batch').skus, 'noon_pdp_batch must expose skus');
@@ -1344,6 +1358,10 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.ok(propsOf('noon_category').titleExclude, 'noon_category must expose titleExclude');
   assert.ok(propsOf('noon_snapshot_save').query, 'noon_snapshot_save must expose query');
   assert.ok(propsOf('noon_snapshot_save').keyword, 'noon_snapshot_save must expose keyword');
+  assert.ok(
+    propsOf('noon_snapshot_save').replaceSameDay,
+    'noon_snapshot_save must expose replaceSameDay',
+  );
   assert.ok(propsOf('noon_snapshot_list').query, 'noon_snapshot_list must expose query');
   assert.ok(propsOf('noon_snapshot_list').keyword, 'noon_snapshot_list must expose keyword');
   assert.ok(propsOf('noon_snapshot_diff').query, 'noon_snapshot_diff must expose query');
@@ -1374,7 +1392,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.2.0');
+  assert.equal(plugin.version, '1.3.0');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -3398,4 +3416,1258 @@ test('v1.2 parseBatchSkuInputs formats and fetchPdpBatch checkpoint/resume + 4-s
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// v1.3.0 feature tests
+// ---------------------------------------------------------------------------
+
+function createReconnectMockClient(state, options = {}) {
+  const listeners = new Map();
+  const closeListeners = new Set();
+  const emit = (method, params, sid) => {
+    const handlers = listeners.get(method);
+    if (!handlers) return;
+    for (const handler of Array.from(handlers)) handler(params, sid);
+  };
+  const name = options.name || 'client';
+  return {
+    connected: false,
+    closed: false,
+    async connect() {
+      this.connected = true;
+      this.closed = false;
+    },
+    isConnected() {
+      return Boolean(this.connected && !this.closed);
+    },
+    on(method, handler) {
+      if (!listeners.has(method)) listeners.set(method, new Set());
+      listeners.get(method).add(handler);
+      return () => listeners.get(method)?.delete(handler);
+    },
+    onClose(handler) {
+      closeListeners.add(handler);
+      return () => closeListeners.delete(handler);
+    },
+    async openWorkingTab() {
+      return { targetId: `tab-${name}`, sessionId: `sess-${name}` };
+    },
+    async closeWorkingTab(targetId) {
+      state.closedTargets.push(targetId);
+    },
+    async close() {
+      this.connected = false;
+      this.closed = true;
+      state.closedClients.push(name);
+    },
+    simulateClose() {
+      this.connected = false;
+      this.closed = true;
+      for (const handler of Array.from(closeListeners)) {
+        try {
+          handler({ code: 1006, reason: 'simulated close' });
+        } catch {
+          // ignore handler failures in test double
+        }
+      }
+    },
+    async send(method, params = {}) {
+      if (!this.connected) throw new Error('CDP client not connected');
+      if (method === 'Target.createTarget') return { targetId: `tab-${name}` };
+      if (method === 'Target.attachToTarget') return { sessionId: `sess-${name}` };
+      if (method === 'Target.closeTarget') {
+        state.closedTargets.push(params.targetId);
+        return { success: true };
+      }
+      if (
+        method === 'Network.enable' ||
+        method === 'Page.enable' ||
+        method === 'Runtime.enable'
+      ) {
+        return {};
+      }
+      if (method === 'Page.navigate') {
+        const url = params.url;
+        state.navigations.push(url);
+        const match = url.match(/noon\.com\/([^/]+)\//);
+        const site = match ? match[1] : 'uae-en';
+        state.currentSite = site;
+        setTimeout(() => {
+          state.navSeq += 1;
+          emit('Network.requestWillBeSent', {
+            requestId: `req-${state.navSeq}`,
+            request: {
+              url: `https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/${site}/?ps=true`,
+              method: 'GET',
+              headers: {
+                ...(MOCK_SITE_HEADERS[site] || MOCK_SITE_HEADERS['uae-en']),
+                cookie: 'secret-cookie-value',
+              },
+            },
+          });
+          emit('Page.loadEventFired', { timestamp: Date.now() / 1000 });
+        }, 1);
+        return { frameId: 'frame-1' };
+      }
+      if (method === 'Runtime.evaluate') {
+        const expression = String(params.expression || '');
+        if (expression.includes('document.documentElement')) {
+          return {
+            result: {
+              type: 'object',
+              value: {
+                lang: 'en-ae',
+                hasSignIn: false,
+                hasSignOut: true,
+                coarseCity: 'Dubai',
+              },
+            },
+          };
+        }
+        if (expression.includes('fetch(spec.url, init)')) {
+          state.fetchCalls.push({ clientName: name, expression });
+          if (options.throwEvaluate) throw new Error(options.throwEvaluate);
+          if (options.waf || state.waf) {
+            return {
+              result: {
+                type: 'object',
+                value: {
+                  ok: false,
+                  status: 403,
+                  url: 'https://www.noon.com/_vs/blocked',
+                  contentType: 'text/html',
+                  byteLength: 45,
+                  elapsedMs: 4,
+                  truncated: false,
+                  text: '<html><body>Access Denied Reference #18.abc. Akamai</body></html>',
+                  error: null,
+                },
+              },
+            };
+          }
+          const payload = {
+            hits: [{ sku: 'N1', name: 'Test SSD', price: 100, sale_price: 90 }],
+            nbHits: 1,
+            nbPages: 1,
+          };
+          const text = JSON.stringify(payload);
+          return {
+            result: {
+              type: 'object',
+              value: {
+                ok: true,
+                status: 200,
+                url: 'https://www.noon.com/_vs/ok',
+                contentType: 'application/json',
+                byteLength: text.length,
+                elapsedMs: 5,
+                truncated: false,
+                text,
+                error: null,
+              },
+            },
+          };
+        }
+        return { result: { type: 'undefined' } };
+      }
+      return {};
+    },
+  };
+}
+
+test('v1.3 F-01: CDP close hooks, session reconnect once, persistent CHROME_NOT_READY and WAF 0-retry', async () => {
+  for (const message of [
+    'Cannot send CDP method Runtime.evaluate: not connected',
+    'CDP WebSocket closed (code 1006)',
+    'Target closed',
+    'Session closed',
+    'Inspector detached',
+    'read ECONNRESET',
+    'socket hang up',
+    'CDP client closed',
+  ]) {
+    assert.equal(isCdpDisconnectError(new Error(message)), true, message);
+  }
+  assert.equal(isCdpDisconnectError(new Error('HTTP 403 Access Denied')), false);
+  assert.equal(isCdpDisconnectError(null), false);
+
+  const cdpClient = new CdpClient();
+  let closeEvents = 0;
+  const offClose = cdpClient.onClose(() => {
+    closeEvents += 1;
+  });
+  assert.equal(cdpClient.isConnected(), false);
+  cdpClient.connected = true;
+  cdpClient.ws = { readyState: 1 };
+  assert.equal(cdpClient.isConnected(), true);
+  cdpClient.closed = true;
+  assert.equal(cdpClient.isConnected(), false);
+  cdpClient.closed = false;
+  cdpClient.ws = null;
+  await cdpClient.close();
+  assert.equal(closeEvents, 1);
+  offClose();
+  const cdpClient2 = new CdpClient();
+  let unsubscribedEvents = 0;
+  const offClose2 = cdpClient2.onClose(() => {
+    unsubscribedEvents += 1;
+  });
+  offClose2();
+  await cdpClient2.close();
+  assert.equal(unsubscribedEvents, 0);
+
+  const makeState = () => ({
+    currentSite: 'uae-en',
+    navigations: [],
+    fetchCalls: [],
+    closedTargets: [],
+    closedClients: [],
+    clients: [],
+    wsUrls: [],
+    navSeq: 0,
+    waf: false,
+  });
+  const makeSession = (state, behaviors, logs) =>
+    new NoonSession({
+      cdpOptions: {
+        ws: 'ws://127.0.0.1:9333/devtools/browser/mock-1',
+        navigationSettleMs: 0,
+        navigationTimeoutMs: 50,
+      },
+      minIntervalMs: 1500,
+      logger: (message) => logs.push(String(message)),
+      clientFactory: async ({ wsUrl }) => {
+        state.wsUrls.push(wsUrl);
+        const index = state.clients.length;
+        const behavior = behaviors[index] || {};
+        const client = createReconnectMockClient(state, {
+          ...behavior,
+          name: `client-${index + 1}`,
+        });
+        state.clients.push(client);
+        return client;
+      },
+    });
+
+  // 1. Simulated WS close -> onClose hook clears state -> next fetch reconnects to the new wsUrl.
+  const state1 = makeState();
+  const logs1 = [];
+  const session1 = makeSession(state1, [{}, {}], logs1);
+  await session1.connect();
+  assert.equal(session1.isHealthy(), true);
+  assert.equal(state1.clients.length, 1);
+  state1.clients[0].simulateClose();
+  assert.equal(session1.isHealthy(), false);
+  assert.equal(session1.client, null);
+  session1.cdpOptions.ws = 'ws://127.0.0.1:9333/devtools/browser/mock-2';
+  const res1 = await session1.fetchApiJson({
+    site: 'uae-en',
+    url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/search/?q=ssd',
+  });
+  assert.equal(res1.status, 200);
+  assert.equal(res1.data.hits[0].sku, 'N1');
+  assert.equal(state1.clients.length, 2);
+  assert.deepEqual(state1.wsUrls, [
+    'ws://127.0.0.1:9333/devtools/browser/mock-1',
+    'ws://127.0.0.1:9333/devtools/browser/mock-2',
+  ]);
+  assert.equal(state1.fetchCalls.length, 1);
+  assert.equal(state1.fetchCalls[0].clientName, 'client-2');
+  await session1.close();
+
+  // 2. Mid-operation CDP disconnect -> reconnect once, log, retry and succeed.
+  const state2 = makeState();
+  const logs2 = [];
+  const session2 = makeSession(
+    state2,
+    [{ throwEvaluate: 'Cannot send CDP method Runtime.evaluate: not connected' }, {}],
+    logs2,
+  );
+  await session2.connect();
+  session2.cdpOptions.ws = 'ws://127.0.0.1:9333/devtools/browser/mock-3';
+  const res2 = await session2.fetchApiJson({
+    site: 'uae-en',
+    url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/search/?q=ssd',
+  });
+  assert.equal(res2.status, 200);
+  assert.equal(state2.clients.length, 2);
+  assert.ok(logs2.includes('[noon-session] CDP disconnected, reconnecting once...'));
+  assert.deepEqual(state2.wsUrls, [
+    'ws://127.0.0.1:9333/devtools/browser/mock-1',
+    'ws://127.0.0.1:9333/devtools/browser/mock-3',
+  ]);
+  assert.equal(state2.clients[0].closed, true);
+  assert.ok(state2.closedClients.includes('client-1'));
+  assert.equal(state2.fetchCalls.length, 2);
+  await session2.close();
+
+  // 3. Persistent disconnect throws structured CHROME_NOT_READY (never UNKNOWN_ERROR), at most 1 retry.
+  const state3 = makeState();
+  const logs3 = [];
+  const session3 = makeSession(
+    state3,
+    [
+      { throwEvaluate: 'CDP WebSocket closed (code 1006)' },
+      { throwEvaluate: 'CDP WebSocket closed (code 1006)' },
+    ],
+    logs3,
+  );
+  await session3.connect();
+  await assert.rejects(
+    () =>
+      session3.fetchApiJson({
+        site: 'uae-en',
+        url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/search/?q=ssd',
+      }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.CHROME_NOT_READY &&
+      err.code !== 'UNKNOWN_ERROR' &&
+      err.message.startsWith('Chrome CDP connection was lost during fetchApiJson:') &&
+      err.details?.operation === 'fetchApiJson' &&
+      err.remediation.includes('noon browser start'),
+  );
+  assert.equal(state3.clients.length, 2, 'must reconnect/retry at most once');
+  assert.equal(
+    logs3.filter((line) => line.includes('CDP disconnected, reconnecting once...')).length,
+    1,
+  );
+  await session3.close();
+
+  // 4. HTTP 403 WAF must stop immediately with 0 retries and NEVER trigger reconnect.
+  const state4 = makeState();
+  const logs4 = [];
+  state4.waf = true;
+  const session4 = makeSession(state4, [{}, {}], logs4);
+  await session4.connect();
+  await assert.rejects(
+    () =>
+      session4.fetchApiJson({
+        site: 'uae-en',
+        url: 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/search/?q=ssd',
+      }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(state4.clients.length, 1, 'WAF must never trigger reconnect');
+  assert.equal(state4.fetchCalls.length, 1, 'WAF must have 0 retries');
+  assert.equal(
+    logs4.some((line) => line.includes('reconnecting once')),
+    false,
+  );
+  assert.equal(state4.clients[0].closed, false);
+  await session4.close();
+});
+
+test('v1.3 F-02: conditional coupon parsing, PDP normalization, SSR bestPriceDom and batch coupon columns', async () => {
+  const first15Raw = [
+    {
+      code: 'FIRST15',
+      title: 'Extra 15% off',
+      detail: 'Extra 15% off your first order',
+      terms: ['New users only'],
+      autoApplied: false,
+      url: '/uae-en/first15',
+    },
+  ];
+  const first15 = parseConditionalCouponOffer(first15Raw, 515);
+  assert.deepEqual(first15.allCouponCodes, ['FIRST15']);
+  assert.equal(first15.discountTags.length, 1);
+  assert.deepEqual(first15.discountTags[0], {
+    code: 'FIRST15',
+    title: 'Extra 15% off',
+    detail: 'Extra 15% off your first order',
+    terms: ['New users only'],
+    autoApplied: false,
+    url: '/uae-en/first15',
+  });
+  assert.deepEqual(first15.bestPriceWithOffers, {
+    price: 437.75,
+    save: 77.25,
+    couponCode: 'FIRST15',
+    title: 'Extra 15% off',
+    detail: 'Extra 15% off your first order',
+    terms: ['New users only'],
+    minOrderAmount: null,
+    capAmount: null,
+    conditional: true,
+    source: 'v3_discount_tags_estimated',
+  });
+
+  const rak50Raw = {
+    discount_tag_code: 'RAK50',
+    discount_tag_title: 'Extra 15% off',
+    discount_tag_detail: 'Extra 15% off up to 50 AED with your Rakbank Credit Cards',
+    discount_tag_terms: [
+      'Extra 15% up to 50 AED off',
+      'Offer is applicable on an order value of 300 AED and above',
+    ],
+    discount_canonical_url: '/rakbank',
+  };
+  const rak50 = parseConditionalCouponOffer(rak50Raw, 500);
+  assert.deepEqual(rak50.allCouponCodes, ['RAK50']);
+  assert.equal(rak50.discountTags[0].url, '/rakbank');
+  assert.equal(rak50.bestPriceWithOffers.price, 450);
+  assert.equal(rak50.bestPriceWithOffers.save, 50);
+  assert.equal(rak50.bestPriceWithOffers.capAmount, 50);
+  assert.equal(rak50.bestPriceWithOffers.minOrderAmount, 300);
+  assert.equal(rak50.bestPriceWithOffers.couponCode, 'RAK50');
+  assert.equal(rak50.bestPriceWithOffers.conditional, true);
+  const rak50BelowMin = parseConditionalCouponOffer(rak50Raw, 200);
+  assert.equal(rak50BelowMin.bestPriceWithOffers, null);
+  assert.deepEqual(rak50BelowMin.allCouponCodes, ['RAK50']);
+  const cappedMax = parseConditionalCouponOffer(
+    [{ code: 'MAX30', title: '20% off', detail: '20% off', terms: 'max cashback AED 30' }],
+    200,
+  );
+  assert.equal(cappedMax.bestPriceWithOffers.save, 30);
+  assert.equal(cappedMax.bestPriceWithOffers.price, 170);
+  assert.equal(cappedMax.bestPriceWithOffers.capAmount, 30);
+
+  const first15Payload = {
+    product: {
+      sku: 'N515',
+      product_title: 'Coupon SSD',
+      brand: 'Samsung',
+      offer_code: 'o1',
+      variants: [
+        {
+          variant: '1TB',
+          offers: [
+            {
+              offer_code: 'o1',
+              sku: 'N515',
+              store_name: 'Noon',
+              partner_code: 'p1',
+              price: 600,
+              sale_price: 515,
+              stock: 3,
+              is_buyable: true,
+              discount_tags: first15Raw,
+              payment_offers: {
+                items: [
+                  { name: 'Emirates NBD', message: '<b>10%</b> cashback' },
+                  { name: 'ADCB', message: '5% off' },
+                ],
+              },
+              cobrand_cashback_data: {
+                visa: { message: '<p>5% cashback</p>' },
+                mastercard: { message: '3% cashback' },
+              },
+            },
+          ],
+        },
+      ],
+      product_rating: { value: 4.6, count: 10 },
+    },
+  };
+  const normalizedPdp = normalizePdpApiResponse(first15Payload, {
+    siteConfig: resolveSite('uae-en'),
+    sku: 'N515',
+    pdpUrl: 'https://www.noon.com/uae-en/-/N515/p/',
+  });
+  assert.deepEqual(normalizedPdp.discountTags, first15.discountTags);
+  assert.deepEqual(normalizedPdp.allCouponCodes, ['FIRST15']);
+  assert.equal(normalizedPdp.bestPriceWithOffers.price, 437.75);
+  assert.equal(normalizedPdp.bestPriceWithOffers.save, 77.25);
+  assert.equal(normalizedPdp.bestPriceWithOffers.conditional, true);
+  assert.equal(normalizedPdp.bestPriceWithOffers.source, 'v3_discount_tags_estimated');
+  assert.deepEqual(normalizedPdp.paymentOffers, [
+    { name: 'Emirates NBD', message: '10% cashback' },
+    { name: 'ADCB', message: '5% off' },
+  ]);
+  assert.deepEqual(normalizedPdp.cobrandCashback, {
+    visa: '5% cashback',
+    mastercard: '3% cashback',
+  });
+
+  const rakPayload = {
+    product: {
+      sku: 'N500',
+      product_title: 'Rakbank SSD',
+      brand: 'Samsung',
+      offer_code: 'o1',
+      variants: [
+        {
+          variant: '1TB',
+          offers: [
+            {
+              offer_code: 'o1',
+              sku: 'N500',
+              store_name: 'Noon',
+              price: 550,
+              sale_price: 500,
+              stock: 2,
+              is_buyable: true,
+              ...rak50Raw,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const normalizedRak = normalizePdpApiResponse(rakPayload, {
+    siteConfig: resolveSite('uae-en'),
+    sku: 'N500',
+  });
+  assert.equal(normalizedRak.bestPriceWithOffers.price, 450);
+  assert.equal(normalizedRak.bestPriceWithOffers.couponCode, 'RAK50');
+  assert.equal(normalizedRak.bestPriceWithOffers.capAmount, 50);
+  assert.equal(normalizedRak.bestPriceWithOffers.minOrderAmount, 300);
+  assert.equal(normalizedRak.discountTags[0].url, '/rakbank');
+
+  const emptyPdp = normalizePdpApiResponse(
+    { product: { sku: 'N0', product_title: 'Empty' } },
+    { siteConfig: resolveSite('uae-en'), sku: 'N0' },
+  );
+  assert.deepEqual(emptyPdp.discountTags, []);
+  assert.deepEqual(emptyPdp.allCouponCodes, []);
+  assert.equal(emptyPdp.bestPriceWithOffers, null);
+  assert.deepEqual(emptyPdp.paymentOffers, []);
+  assert.equal(emptyPdp.cobrandCashback, null);
+
+  const legacySsrSnapshot = {
+    url: 'https://www.noon.com/uae-en/-/N700/p/',
+    title: 'DOM PDP',
+    ldJson: [
+      {
+        '@type': 'Product',
+        name: 'DOM SSD',
+        brand: { name: 'Crucial' },
+        offers: { price: 515, priceCurrency: 'AED' },
+      },
+    ],
+    capturedNetworkJson: [],
+  };
+  const ssrSnapshotWithBestPrice = {
+    ...legacySsrSnapshot,
+    bestPriceDom: {
+      price: 437.75,
+      save: 77.25,
+      couponCode: 'FIRST15',
+      note: 'Best Price with FIRST15',
+      allCouponCodes: ['FIRST15', 'RAK50'],
+    },
+  };
+  const ssrPdp = await fetchPdp(
+    {
+      async loadPageSnapshot() {
+        return ssrSnapshotWithBestPrice;
+      },
+    },
+    { site: 'uae-en', skuOrUrl: 'N700', mode: 'ssr', withCarousels: false },
+  );
+  assert.deepEqual(ssrPdp.bestPriceWithOffers, {
+    price: 437.75,
+    save: 77.25,
+    couponCode: 'FIRST15',
+    note: 'Best Price with FIRST15',
+    conditional: true,
+    source: 'pdp_dom_best_price_v2',
+  });
+  assert.deepEqual(ssrPdp.allCouponCodes, ['FIRST15', 'RAK50']);
+  assert.deepEqual(ssrPdp.discountTags, []);
+  assert.deepEqual(ssrPdp.paymentOffers, []);
+  assert.equal(ssrPdp.cobrandCashback, null);
+
+  const noPriceDomPdp = await fetchPdp(
+    {
+      async loadPageSnapshot() {
+        return {
+          ...legacySsrSnapshot,
+          bestPriceDom: { price: null, allCouponCodes: ['X'] },
+        };
+      },
+    },
+    { site: 'uae-en', skuOrUrl: 'N700', mode: 'ssr', withCarousels: false },
+  );
+  assert.equal(noPriceDomPdp.bestPriceWithOffers, null);
+  assert.deepEqual(noPriceDomPdp.allCouponCodes, ['X']);
+
+  const batchPayload = {
+    product: {
+      sku: 'N600',
+      product_title: 'Batch Coupon SSD',
+      brand: 'Samsung',
+      offer_code: 'o1',
+      variants: [
+        {
+          variant: '1TB',
+          offers: [
+            {
+              offer_code: 'o1',
+              sku: 'N600',
+              store_name: 'Seller',
+              price: 600,
+              sale_price: 515,
+              stock: 2,
+              is_buyable: true,
+              discount_tags: [
+                {
+                  code: 'FIRST15',
+                  title: 'Extra 15% off',
+                  detail: 'Extra 15% off your first order',
+                  terms: 'New users only',
+                },
+                {
+                  code: 'RAK50',
+                  title: 'Extra 15% off',
+                  detail: 'Extra 15% off up to 50 AED',
+                  terms: ['Offer is applicable on an order value of 300 AED and above'],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      product_rating: { value: 4.5, count: 5 },
+    },
+  };
+  const batchResult = await fetchPdpBatch(
+    {
+      async fetchApiJson() {
+        return { data: batchPayload };
+      },
+      async loadPageSnapshot() {
+        throw new Error('SSR should not be used');
+      },
+    },
+    { site: 'uae-en', skus: ['N600'], mode: 'api', withCarousels: false },
+  );
+  assert.equal(batchResult.rows.length, 1);
+  const batchRow = batchResult.rows[0];
+  assert.equal(batchRow.best_price_with_offers, 437.75);
+  assert.equal(batchRow.best_price_save, 77.25);
+  assert.equal(batchRow.best_price_coupon_code, 'FIRST15');
+  assert.equal(batchRow.best_price_conditional, true);
+  assert.equal(batchRow.all_coupon_codes, 'FIRST15; RAK50');
+});
+
+test('v1.3 F-03/F-06: low_stock_nudge_value, lowest_price_window and nudges_structured normalization', () => {
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('offer_count_in_listing'), SLIM_PRODUCT_COLUMNS.indexOf('offer_code') + 1);
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('seen_offer_codes'), SLIM_PRODUCT_COLUMNS.indexOf('offer_code') + 2);
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('low_stock_nudge_value'), SLIM_PRODUCT_COLUMNS.indexOf('low_stock_nudge') + 1);
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('lowest_price_window'), SLIM_PRODUCT_COLUMNS.indexOf('is_selling_fast') + 1);
+  assert.equal(SLIM_PRODUCT_COLUMNS.indexOf('nudges_structured'), SLIM_PRODUCT_COLUMNS.indexOf('badges_or_nudges') + 1);
+
+  assert.equal(extractLowStockNudgeValue({ low_stock_nudge_value: 4 }, null), 4);
+  assert.equal(extractLowStockNudgeValue({ lowStockNudgeValue: '7' }, null), 7);
+  assert.equal(extractLowStockNudgeValue({}, 'Only 3 left in stock'), 3);
+  assert.equal(extractLowStockNudgeValue({}, 'Hurry last 2 left'), 2);
+  assert.equal(extractLowStockNudgeValue({}, 'in stock'), null);
+  assert.equal(extractLowStockNudgeValue({}, null), null);
+
+  assert.equal(
+    extractLowestPriceWindow({ nudges: [{ code: 'price', text: 'Lowest price in 7 days' }] }),
+    '7_days',
+  );
+  assert.equal(
+    extractLowestPriceWindow({ nudges: [{ code: 'price', text: 'Lowest price in 30 days' }] }),
+    '30_days',
+  );
+  assert.equal(
+    extractLowestPriceWindow({ nudges: [{ code: 'price', text: 'Lowest price in a year' }] }),
+    '365_days',
+  );
+  assert.equal(
+    extractLowestPriceWindow({ nudges: [{ text: 'Lowest price in 365 days' }] }),
+    '365_days',
+  );
+  assert.equal(
+    extractLowestPriceWindow({ nudges: [{ code: 'cbs', text: '#1 in SSD' }] }),
+    null,
+  );
+  assert.equal(extractLowestPriceWindow({ nudges: [] }), null);
+  assert.equal(extractLowestPriceWindow({}), null);
+
+  assert.deepEqual(
+    normalizeStructuredNudges({
+      nudges: [
+        { code: 'cbs', text: '#16 in Internal Solid State Drives' },
+        { text: 'Selling fast' },
+        'Lowest price in 30 days',
+        { foo: 'bar' },
+      ],
+    }),
+    [
+      { code: 'cbs', text: '#16 in Internal Solid State Drives' },
+      { code: null, text: 'Selling fast' },
+      { code: null, text: 'Lowest price in 30 days' },
+    ],
+  );
+  assert.equal(normalizeStructuredNudges({ nudges: [] }), null);
+  assert.equal(normalizeStructuredNudges({ nudges: 'not-array' }), null);
+  assert.equal(normalizeStructuredNudges({}), null);
+
+  const row = normalizeCatalogHit(
+    {
+      sku: 'L1',
+      name: 'Low Stock SSD',
+      price: 100,
+      sale_price: 90,
+      stock: 2,
+      low_stock_nudge_value: 4,
+      nudges: [
+        { code: 'stock_left', text: 'Only 4 left in stock' },
+        { code: 'price', text: 'Lowest price in 30 days' },
+        { code: 'selling_fast', text: 'Selling out fast' },
+        { code: 'cbs', text: '#3 in SSD' },
+      ],
+    },
+    { site: 'uae-en' },
+  );
+  assert.equal(row.stock, 2);
+  assert.equal(row.low_stock_nudge, 'Only 4 left in stock');
+  assert.equal(row.low_stock_nudge_value, 4);
+  assert.equal(row.is_selling_fast, true);
+  assert.equal(row.lowest_price_window, '30_days');
+  assert.ok(Array.isArray(row.nudges_structured));
+  assert.equal(row.nudges_structured.length, 4);
+  assert.deepEqual(row.nudges_structured[1], {
+    code: 'price',
+    text: 'Lowest price in 30 days',
+  });
+  assert.ok(typeof row.badges_or_nudges === 'string' && row.badges_or_nudges.includes('Selling out fast'));
+
+  const fallbackRow = normalizeCatalogHit(
+    {
+      sku: 'L2',
+      name: 'Fallback Low Stock SSD',
+      stock: 3,
+      nudges: [{ code: 'stock_left', text: 'Only 3 left in stock' }],
+    },
+    { site: 'uae-en' },
+  );
+  assert.equal(fallbackRow.low_stock_nudge, 'Only 3 left in stock');
+  assert.equal(fallbackRow.low_stock_nudge_value, 3);
+  assert.equal(fallbackRow.lowest_price_window, null);
+  assert.deepEqual(fallbackRow.nudges_structured, [
+    { code: 'stock_left', text: 'Only 3 left in stock' },
+  ]);
+
+  const noNudges = normalizeCatalogHit(
+    { sku: 'L3', name: 'No Nudges', stock: 1 },
+    { site: 'uae-en' },
+  );
+  assert.equal(noNudges.low_stock_nudge_value, null);
+  assert.equal(noNudges.lowest_price_window, null);
+  assert.equal(noNudges.nudges_structured, null);
+});
+
+test('v1.3 F-04/F-07: multi-offer transparency, keepOffers and pre/post-filter metadata', async () => {
+  const items = [
+    { sku: 'S1', offer_code: 'O1', is_sponsored: false, name: 'A', price: 100 },
+    { sku: 'S1', offer_code: 'O2', is_sponsored: false, name: 'B', price: 110 },
+    { sku: 'S1', offer_code: 'O1', is_sponsored: true, name: 'A ad', price: 100 },
+    { sku: 'S1', offer_code: 'O1', is_sponsored: false, name: 'A duplicate', price: 100 },
+    { sku: 'S2', offer_code: 'O3', is_sponsored: false, name: 'C', price: 50 },
+    { sku: 'S3', offer_code: null, is_sponsored: false, name: 'D', price: 70 },
+  ];
+  const defaultResult = dedupeProducts(items);
+  assert.equal(defaultResult.rawCount, 6);
+  assert.equal(defaultResult.adCount, 1);
+  assert.equal(defaultResult.duplicateCount, 3);
+  assert.equal(defaultResult.uniqueSkuCount, 3);
+  assert.equal(defaultResult.multiOfferSkuCount, 1);
+  const bySku = new Map(defaultResult.items.map((item) => [item.sku, item]));
+  assert.equal(bySku.get('S1').name, 'A');
+  assert.equal(bySku.get('S1').offer_count_in_listing, 2);
+  assert.equal(bySku.get('S1').seen_offer_codes, 'O1,O2');
+  assert.equal(bySku.get('S2').offer_count_in_listing, 1);
+  assert.equal(bySku.get('S2').seen_offer_codes, 'O3');
+  assert.equal(bySku.get('S3').offer_count_in_listing, 1);
+  assert.equal(bySku.get('S3').seen_offer_codes, null);
+
+  const keepResult = dedupeProducts(items, { keepOffers: true });
+  assert.equal(keepResult.rawCount, 6);
+  assert.equal(keepResult.adCount, 1);
+  assert.equal(keepResult.multiOfferSkuCount, 1);
+  assert.equal(keepResult.duplicateCount, 2);
+  assert.equal(keepResult.items.length, 4);
+  assert.equal(keepResult.uniqueSkuCount, 4);
+  const keptS1 = keepResult.items.filter((item) => item.sku === 'S1');
+  assert.equal(keptS1.length, 2);
+  assert.deepEqual(keptS1.map((item) => item.offer_code).sort(), ['O1', 'O2']);
+  assert.ok(
+    keptS1.every(
+      (item) => item.offer_count_in_listing === 2 && item.seen_offer_codes === 'O1,O2',
+    ),
+  );
+  const keptS1O1 = keptS1.find((item) => item.offer_code === 'O1');
+  assert.equal(keptS1O1.name, 'A');
+  assert.equal(keptS1O1.is_sponsored, false);
+  const organicKeep = dedupeProducts(items, { excludeAds: true, keepOffers: true });
+  assert.ok(organicKeep.items.every((item) => !item.is_sponsored));
+  assert.equal(organicKeep.multiOfferSkuCount, 1);
+
+  const hitsByPage = {
+    1: [
+      { sku: 'S1', offer_code: 'O1', is_ad: false, name: 'A', price: 100 },
+      { sku: 'S1', offer_code: 'O2', is_ad: false, name: 'B', price: 110 },
+      { sku: 'S2', offer_code: 'O3', is_ad: false, name: 'C', price: 50 },
+    ],
+    2: [
+      { sku: 'S1', offer_code: 'O1', is_ad: false, name: 'A', price: 100 },
+      { sku: 'S2', offer_code: 'O3', is_ad: false, name: 'C dup', price: 50 },
+    ],
+  };
+  const mockSearchSession = {
+    async fetchApiJson({ url }) {
+      const page = Number(new URL(url).searchParams.get('page') || 1);
+      return {
+        data: {
+          hits: hitsByPage[page] || [],
+          nbHits: 10,
+          nbPages: 2,
+          hitsPerPage: 3,
+        },
+      };
+    },
+  };
+  const rawCatalog = await fetchSearch(mockSearchSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 2,
+  });
+  assert.deepEqual(rawCatalog.hitsPerPageObserved, [3, 2]);
+  assert.equal(rawCatalog.keepOffers, false);
+  assert.equal(rawCatalog.multiOfferSkuCount, 1);
+  assert.equal(rawCatalog.rawRowCount, 5);
+  assert.equal(rawCatalog.items.length, 5);
+  assert.ok(
+    rawCatalog.items
+      .filter((item) => item.sku === 'S1')
+      .every(
+        (item) => item.offer_count_in_listing === 2 && item.seen_offer_codes === 'O1,O2',
+      ),
+  );
+  assert.ok(
+    rawCatalog.items
+      .filter((item) => item.sku === 'S2')
+      .every(
+        (item) => item.offer_count_in_listing === 1 && item.seen_offer_codes === 'O3',
+      ),
+  );
+  const keepCatalog = await fetchSearch(mockSearchSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 2,
+    keepOffers: true,
+  });
+  assert.equal(keepCatalog.keepOffers, true);
+  assert.equal(keepCatalog.duplicateCount, 2);
+  assert.equal(keepCatalog.items.length, 3);
+  assert.equal(keepCatalog.multiOfferSkuCount, 1);
+  assert.equal(keepCatalog.items.filter((item) => item.sku === 'S1').length, 2);
+  assert.equal(keepCatalog.rawRowCount, 5);
+  const dedupeCatalog = await fetchSearch(mockSearchSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    pages: 2,
+    dedupe: true,
+  });
+  assert.equal(dedupeCatalog.keepOffers, false);
+  assert.equal(dedupeCatalog.duplicateCount, 3);
+  assert.equal(dedupeCatalog.items.length, 2);
+});
+
+test('v1.3 F-08: snapshot replaceSameDay and diff comparability guards', async () => {
+  const dir = await makeTempDir('v13-snap-');
+  const dbPath = path.join(dir, 'v13.sqlite');
+  const store = new SnapshotStore(dbPath);
+  try {
+    const day1 = '2026-12-20T08:00:00Z';
+    const run1 = store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'data-storage',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 10,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'A1', name: 'Replace Old', price: 100, sale_price: 90 })],
+      capturedAtUtc: day1,
+    });
+    assert.deepEqual(run1.replacedRunIds, []);
+    const run2 = store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'data-storage',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 12,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'B1', name: 'Replace New', price: 120, sale_price: 110 })],
+      capturedAtUtc: '2026-12-20T10:00:00Z',
+      replaceSameDay: true,
+    });
+    assert.deepEqual(run2.replacedRunIds, [run1.runId]);
+    const runsAfterReplace = store.listSnapshots({ site: 'uae-en', targetKey: 'data-storage' });
+    assert.equal(runsAfterReplace.length, 1);
+    assert.equal(runsAfterReplace[0].runId, run2.runId);
+    const oldSnapshots = store.db
+      .prepare('SELECT COUNT(*) AS c FROM product_snapshots WHERE run_id = ?')
+      .get(run1.runId);
+    assert.equal(Number(oldSnapshots.c), 0);
+    const otherTargetRun = store.saveSnapshot({
+      site: 'uae-en',
+      currency: 'AED',
+      sourceType: 'category',
+      targetKey: 'other-target',
+      fulfillmentFilter: 'all',
+      params: { pages: 1 },
+      nbHits: 5,
+      nbPages: 1,
+      pagesFetched: 1,
+      items: [makeSlim({ sku: 'C1', name: 'Other Target', price: 50, sale_price: 45 })],
+      capturedAtUtc: day1,
+      replaceSameDay: true,
+    });
+    assert.deepEqual(otherTargetRun.replacedRunIds, []);
+
+    const savePair = (targetKey, from, to) => {
+      store.saveSnapshot({
+        site: 'uae-en',
+        currency: 'AED',
+        sourceType: 'category',
+        targetKey,
+        fulfillmentFilter: from.fulfillmentFilter,
+        params: { pages: from.pagesFetched },
+        nbHits: 10,
+        nbPages: 2,
+        pagesFetched: from.pagesFetched,
+        items: [makeSlim({ sku: 'N1', name: 'Normal SSD', price: 100, sale_price: 90 })],
+        capturedAtUtc: from.capturedAtUtc,
+      });
+      return store.saveSnapshot({
+        site: 'uae-en',
+        currency: 'AED',
+        sourceType: 'category',
+        targetKey,
+        fulfillmentFilter: to.fulfillmentFilter,
+        params: { pages: to.pagesFetched },
+        nbHits: 10,
+        nbPages: 2,
+        pagesFetched: to.pagesFetched,
+        items: [makeSlim({ sku: 'N1', name: 'Normal SSD', price: 100, sale_price: 90 })],
+        capturedAtUtc: to.capturedAtUtc,
+      });
+    };
+
+    savePair(
+      'same-day',
+      { capturedAtUtc: '2026-12-21T08:00:00Z', pagesFetched: 1, fulfillmentFilter: 'all' },
+      { capturedAtUtc: '2026-12-21T08:30:00Z', pagesFetched: 1, fulfillmentFilter: 'all' },
+    );
+    const sameDayDiff = store.diffSnapshots({
+      site: 'uae-en',
+      targetKey: 'same-day',
+      sourceType: 'category',
+    });
+    assert.equal(sameDayDiff.comparable, false);
+    assert.deepEqual(sameDayDiff.comparabilityWarnings, [
+      'Snapshots are less than 1 hour apart (same-day diff); velocity and rank deltas may be noisy.',
+    ]);
+    assert.equal(sameDayDiff.summary.comparable, false);
+    assert.deepEqual(
+      sameDayDiff.summary.comparabilityWarnings,
+      sameDayDiff.comparabilityWarnings,
+    );
+
+    savePair(
+      'depth-diff',
+      { capturedAtUtc: '2026-12-10T00:00:00Z', pagesFetched: 1, fulfillmentFilter: 'all' },
+      { capturedAtUtc: '2026-12-12T00:00:00Z', pagesFetched: 2, fulfillmentFilter: 'all' },
+    );
+    const depthDiff = store.diffSnapshots({
+      site: 'uae-en',
+      targetKey: 'depth-diff',
+      sourceType: 'category',
+    });
+    assert.equal(depthDiff.comparable, false);
+    assert.deepEqual(depthDiff.comparabilityWarnings, [
+      'Different page depth (from=1 pages vs to=2 pages); newSkus/droppedSkus counts are not directly comparable.',
+    ]);
+    assert.equal(depthDiff.summary.comparable, false);
+    assert.deepEqual(depthDiff.summary.comparabilityWarnings, depthDiff.comparabilityWarnings);
+
+    savePair(
+      'fulfillment-diff',
+      { capturedAtUtc: '2026-12-10T00:00:00Z', pagesFetched: 1, fulfillmentFilter: 'all' },
+      { capturedAtUtc: '2026-12-12T00:00:00Z', pagesFetched: 1, fulfillmentFilter: 'rocket' },
+    );
+    const fulfillmentDiff = store.diffSnapshots({
+      site: 'uae-en',
+      targetKey: 'fulfillment-diff',
+      sourceType: 'category',
+    });
+    assert.equal(fulfillmentDiff.comparable, false);
+    assert.deepEqual(fulfillmentDiff.comparabilityWarnings, [
+      'Different fulfillment filter (from=all vs to=rocket).',
+    ]);
+    assert.equal(fulfillmentDiff.summary.comparable, false);
+
+    savePair(
+      'normal-diff',
+      { capturedAtUtc: '2026-12-01T00:00:00Z', pagesFetched: 1, fulfillmentFilter: 'all' },
+      { capturedAtUtc: '2026-12-11T00:00:00Z', pagesFetched: 1, fulfillmentFilter: 'all' },
+    );
+    const normalDiff = store.diffSnapshots({
+      site: 'uae-en',
+      targetKey: 'normal-diff',
+      sourceType: 'category',
+    });
+    assert.equal(normalDiff.comparable, true);
+    assert.deepEqual(normalDiff.comparabilityWarnings, []);
+    assert.equal(normalDiff.summary.comparable, true);
+    assert.deepEqual(normalDiff.summary.comparabilityWarnings, []);
+  } finally {
+    store.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.3 F-09: local rankAndLimitProducts and fetchSearch integration', async () => {
+  assert.deepEqual([...RANK_BY_OPTIONS], [
+    'rating_count',
+    'rating_value',
+    'bsr',
+    'effective_price_asc',
+    'effective_price_desc',
+    'discount_pct',
+  ]);
+  assert.equal(Object.isFrozen(RANK_BY_OPTIONS), true);
+
+  const items = [
+    {
+      sku: 'B',
+      rating_count: 10,
+      rating_value: 4.5,
+      bsr_numeric: 30,
+      sale_price: 200,
+      discount_pct: 10,
+    },
+    {
+      sku: 'A',
+      rating_count: 50,
+      rating_value: 4.5,
+      bsr_numeric: 10,
+      price: 100,
+      discount_pct: null,
+    },
+    {
+      sku: 'C',
+      rating_count: null,
+      rating_value: 4.9,
+      bsr_numeric: null,
+      best_price: 50,
+      discount_pct: 25,
+    },
+    {
+      sku: 'D',
+      rating_count: 50,
+      rating_value: 4.2,
+      bsr_numeric: 5,
+      price: 300,
+      discount_pct: 5,
+    },
+  ];
+  const skus = (result) => result.items.map((item) => item.sku);
+  assert.deepEqual(skus(rankAndLimitProducts(items, { rankBy: 'rating_count' })), [
+    'D',
+    'A',
+    'B',
+    'C',
+  ]);
+  assert.deepEqual(skus(rankAndLimitProducts(items, { rankBy: 'rating_value' })), [
+    'C',
+    'A',
+    'B',
+    'D',
+  ]);
+  assert.deepEqual(skus(rankAndLimitProducts(items, { rankBy: 'bsr' })), [
+    'D',
+    'A',
+    'B',
+    'C',
+  ]);
+  assert.deepEqual(skus(rankAndLimitProducts(items, { rankBy: 'effective_price_asc' })), [
+    'C',
+    'A',
+    'B',
+    'D',
+  ]);
+  assert.deepEqual(skus(rankAndLimitProducts(items, { rankBy: 'effective_price_desc' })), [
+    'D',
+    'B',
+    'A',
+    'C',
+  ]);
+  assert.deepEqual(skus(rankAndLimitProducts(items, { rankBy: 'discount_pct' })), [
+    'C',
+    'B',
+    'D',
+    'A',
+  ]);
+  const topRated = rankAndLimitProducts(items, { rankBy: 'rating_count', top: 2 });
+  assert.deepEqual(skus(topRated), ['D', 'A']);
+  assert.equal(topRated.preTopCount, 4);
+  const topOnly = rankAndLimitProducts(items, { top: 2 });
+  assert.deepEqual(skus(topOnly), ['B', 'A']);
+  assert.equal(topOnly.preTopCount, 4);
+  const tieItems = [
+    { sku: 'Z', rating_count: 1, bsr_numeric: null },
+    { sku: 'Y', rating_count: 1, bsr_numeric: null },
+  ];
+  assert.deepEqual(skus(rankAndLimitProducts(tieItems, { rankBy: 'rating_count' })), [
+    'Y',
+    'Z',
+  ]);
+  assert.throws(
+    () => rankAndLimitProducts(items, { rankBy: 'bogus' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  for (const badTop of [0, -1, 1.5, 'abc']) {
+    assert.throws(
+      () => rankAndLimitProducts(items, { top: badTop }),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+    );
+  }
+
+  const rankHits = [
+    {
+      sku: 'R1',
+      name: 'Keep SSD cheap',
+      brand: 'Samsung',
+      price: 50,
+      rating_count: 5,
+      rating_value: 4.1,
+      bsr_numeric: 100,
+      discount_pct: 5,
+    },
+    {
+      sku: 'R2',
+      name: 'Keep SSD mid',
+      brand: 'Samsung',
+      price: 150,
+      rating_count: 50,
+      rating_value: 4.8,
+      bsr_numeric: 10,
+      discount_pct: 20,
+    },
+    {
+      sku: 'R3',
+      name: 'Drop HDD',
+      brand: 'Samsung',
+      price: 10,
+      rating_count: 100,
+      rating_value: 4.9,
+      bsr_numeric: 1,
+      discount_pct: 30,
+    },
+    {
+      sku: 'R4',
+      name: 'Keep SSD high',
+      brand: 'Samsung',
+      price: 250,
+      rating_count: 20,
+      rating_value: 4.5,
+      bsr_numeric: 20,
+      discount_pct: null,
+    },
+  ];
+  let rankSessionCalls = 0;
+  const rankSession = {
+    async fetchApiJson() {
+      rankSessionCalls += 1;
+      return {
+        data: { hits: rankHits, nbHits: 4, nbPages: 1, hitsPerPage: 4 },
+      };
+    },
+  };
+  const ranked = await fetchSearch(rankSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    titleInclude: 'ssd',
+    rankBy: 'effective_price_asc',
+    top: 2,
+  });
+  assert.equal(rankSessionCalls, 1);
+  assert.equal(ranked.rankBy, 'effective_price_asc');
+  assert.equal(ranked.top, 2);
+  assert.equal(ranked.filteredOutCount, 1);
+  assert.deepEqual(ranked.items.map((item) => item.sku), ['R1', 'R2']);
+  const rankedByRating = await fetchSearch(rankSession, {
+    site: 'uae-en',
+    query: 'ssd',
+    rankBy: 'rating_count',
+    top: 2,
+  });
+  assert.deepEqual(rankedByRating.items.map((item) => item.sku), ['R3', 'R2']);
+  rankSessionCalls = 0;
+  await assert.rejects(
+    () => fetchSearch(rankSession, { site: 'uae-en', query: 'ssd', rankBy: 'bogus' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.equal(rankSessionCalls, 0, 'invalid rankBy must fail before any network fetch');
+});
+
+test('v1.3 F-11: docs truthfulness, SKILL byte-equality and embedded prompt sync', async () => {
+  const readme = await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  const install = await fs.readFile(path.join(REPO_ROOT, 'INSTALL_PROMPT.md'), 'utf8');
+  const skill = await fs.readFile(
+    path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const pluginSkill = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const agents = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+    'utf8',
+  );
+  const report = await fs.readFile(
+    path.join(REPO_ROOT, 'reports', 'noon-api-audit-report.md'),
+    'utf8',
+  );
+  assert.equal(skill, pluginSkill);
+  const fenceRe = /````markdown\r?\n([\s\S]*?)\r?\n````/;
+  const readmePrompt = readme.match(fenceRe)?.[1] || '';
+  const installPrompt = install.match(fenceRe)?.[1] || '';
+  assert.ok(readmePrompt.length > 100);
+  assert.equal(readmePrompt, installPrompt);
+  for (const doc of [readme, install, skill, agents]) {
+    for (const required of [
+      'Best Price with offers',
+      'low_stock_nudge_value',
+      'lowest_price_window',
+      'nudges_structured',
+      'discountTags',
+      'bestPriceWithOffers',
+      'paymentOffers',
+      '--keep-offers',
+      'offer_count_in_listing',
+      'multiOfferSkuCount',
+      '--rank-by',
+      '--top',
+      'comparable',
+      'comparabilityWarnings',
+      '--replace-today',
+      'no-backfill',
+      'listPrice',
+    ]) {
+      assert.ok(doc.includes(required), `missing "${required}" in public docs`);
+    }
+    assert.ok(doc.includes('stock'));
+    assert.ok(doc.includes('best_price'));
+    assert.ok(!doc.includes('127.0.0.1:17897'), 'personal proxy leaked into public docs');
+  }
+  assert.ok(report.includes('封顶 <= 10'));
+  assert.ok(report.includes('low_stock_nudge_value'));
+  assert.ok(report.includes('Best Price with offers'));
 });

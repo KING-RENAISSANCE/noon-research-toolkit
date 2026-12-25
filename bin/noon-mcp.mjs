@@ -37,7 +37,7 @@ import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.2.0';
+let VERSION = '1.3.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -61,7 +61,12 @@ function diag(...args) {
 }
 
 async function getSession() {
-  if (sharedSession) return sharedSession;
+  if (sharedSession) {
+    if (typeof sharedSession.isHealthy !== 'function' || sharedSession.isHealthy()) {
+      return sharedSession;
+    }
+    await resetSharedSession();
+  }
   if (!sharedSessionPromise) {
     sharedSessionPromise = (async () => {
       const session = new NoonSession({ persistentTab: true });
@@ -74,6 +79,31 @@ async function getSession() {
     });
   }
   return sharedSessionPromise;
+}
+
+async function resetSharedSession() {
+  const session = sharedSession;
+  const pending = sharedSessionPromise;
+  sharedSession = null;
+  sharedSessionPromise = null;
+  let toClose = session;
+  if (!toClose && pending) {
+    try {
+      toClose = await pending;
+    } catch {
+      toClose = null;
+    }
+    if (sharedSession && sharedSession === toClose) {
+      sharedSession = null;
+    }
+  }
+  if (toClose) {
+    try {
+      await toClose.close();
+    } catch {
+      // ignore best-effort session close errors
+    }
+  }
 }
 
 function jsonResponse(envelope) {
@@ -129,6 +159,14 @@ function metaFor(command, result, args = {}, extra = {}) {
     sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
+    multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
+    hitsPerPageObserved: result?.hitsPerPageObserved ?? null,
+    keepOffers: result?.keepOffers ?? false,
+    savedRowCount: result?.savedRowCount ?? null,
+    savedAdCount: result?.savedAdCount ?? null,
+    fetchedRawRowCount: result?.fetchedRawRowCount ?? null,
+    fetchedAdCount: result?.fetchedAdCount ?? null,
+    fetchedAdSharePct: result?.fetchedAdSharePct ?? null,
     savedTo: extra.savedTo ?? null,
   };
 }
@@ -268,6 +306,9 @@ const catalogShape = {
   partner: z.string().optional(),
   excludeAds: z.boolean().optional(),
   dedupe: z.boolean().optional(),
+  keepOffers: z.boolean().optional().describe('Keep distinct seller offers per SKU (dedupe by sku + offer_code)'),
+  rankBy: z.string().optional().describe('Local ranking: rating_count, rating_value, bsr, effective_price_asc, effective_price_desc, discount_pct'),
+  top: z.coerce.number().int().min(1).optional().describe('Keep only the top N items after local ranking'),
   titleInclude: z.string().optional().describe('Case-insensitive regex filter: keep products whose name matches'),
   titleExclude: z.string().optional().describe('Case-insensitive regex filter: drop products whose name matches'),
   inlineLimit: z.coerce.number().int().min(1).max(MAX_INLINE_LIMIT).optional().describe('Max rows inline (default 20, max 50)'),
@@ -289,6 +330,9 @@ function catalogOptions(args, extra = {}) {
     partner: args.partner,
     excludeAds: Boolean(args.excludeAds),
     dedupe: Boolean(args.dedupe),
+    keepOffers: Boolean(args.keepOffers),
+    rankBy: args.rankBy,
+    top: args.top,
     titleInclude: args.titleInclude,
     titleExclude: args.titleExclude,
     ...extra,
@@ -312,6 +356,13 @@ server.registerTool(
         chromePath: args.chromePath,
         startUrl: args.startUrl,
       });
+      if (
+        sharedSession &&
+        (!sharedSession.isHealthy() ||
+          (data.wsUrl && sharedSession.resolvedCdp?.wsUrl !== data.wsUrl))
+      ) {
+        await resetSharedSession();
+      }
       return { data };
     }),
 );
@@ -327,6 +378,16 @@ server.registerTool(
   async (args) =>
     toolHandler('browser status', args, async () => {
       const data = await getManagedBrowserStatus({ port: args.port ?? DEFAULT_ISOLATED_PORT });
+      data.mcpSession = {
+        connected: Boolean(sharedSession && sharedSession.isHealthy()),
+        wsUrl: sharedSession?.resolvedCdp?.wsUrl || null,
+        matchesBrowser: Boolean(
+          sharedSession &&
+            sharedSession.isHealthy() &&
+            data.wsUrl &&
+            sharedSession.resolvedCdp?.wsUrl === data.wsUrl,
+        ),
+      };
       return { data };
     }),
 );
@@ -348,6 +409,10 @@ server.registerTool(
         site: args.site,
         dbPath: args.dbPath || args.db || defaultDbPath(),
       });
+      data.mcpSession = {
+        connected: session.isHealthy(),
+        wsUrl: session.resolvedCdp?.wsUrl || null,
+      };
       return { data };
     }),
 );
@@ -656,6 +721,9 @@ server.registerTool(
         pagesCapped: catalog.pagesCapped,
         filteredOutCount: catalog.filteredOutCount,
         titleMatchSharePct: catalog.titleMatchSharePct,
+        keepOffers: catalog.keepOffers,
+        multiOfferSkuCount: catalog.multiOfferSkuCount,
+        hitsPerPageObserved: catalog.hitsPerPageObserved,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -727,6 +795,9 @@ server.registerTool(
         organicRawCount: catalog.organicRawCount,
         adSharePct: catalog.adSharePct,
         fulfillment: catalog.fulfillment,
+        keepOffers: catalog.keepOffers,
+        multiOfferSkuCount: catalog.multiOfferSkuCount,
+        hitsPerPageObserved: catalog.hitsPerPageObserved,
       };
       const { data, savedTo } = await truncateListResult(result, 'winners', args, 'new-winners');
       return { data, metaExtra: { savedTo } };
@@ -747,6 +818,10 @@ server.registerTool(
       inlineLimit: catalogShape.inlineLimit,
       outPath: catalogShape.outPath,
       format: catalogShape.format,
+      replaceSameDay: z
+        .boolean()
+        .optional()
+        .describe('Replace an existing same-day run for the same site/sourceType/targetKey'),
       ...catalogShape,
     },
   },
@@ -783,6 +858,7 @@ server.registerTool(
           pagesFetched: catalog.pagesFetched,
           items: catalog.items,
           capturedAtUtc: catalog.capturedAtUtc,
+          replaceSameDay: Boolean(args.replaceSameDay),
         });
         const data = {
           ...saved,
@@ -796,6 +872,16 @@ server.registerTool(
           pagesFetched: catalog.pagesFetched,
           rawRowCount: catalog.rawRowCount,
           adCount: catalog.adCount,
+          savedRowCount: saved.rowCount,
+          savedAdCount: saved.adCount,
+          fetchedRawRowCount: catalog.rawRowCount,
+          fetchedAdCount: catalog.adCount,
+          fetchedAdSharePct: catalog.adSharePct,
+          keepOffers: catalog.keepOffers,
+          multiOfferSkuCount: catalog.multiOfferSkuCount,
+          hitsPerPageObserved: catalog.hitsPerPageObserved,
+          rankBy: catalog.rankBy,
+          top: catalog.top,
           organicRawCount: catalog.organicRawCount,
           adSharePct: catalog.adSharePct,
           pagesCapped: catalog.pagesCapped,

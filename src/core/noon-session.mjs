@@ -30,6 +30,14 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const CDP_DISCONNECT_RE =
+  /not connected|WebSocket closed|Target closed|Session closed|Inspector detached|ECONNRESET|socket hang up|CDP client closed/i;
+
+export function isCdpDisconnectError(err) {
+  const message = err?.message;
+  return typeof message === 'string' && CDP_DISCONNECT_RE.test(message);
+}
+
 function isNoonUrl(url) {
   try {
     const parsed = new URL(url);
@@ -62,7 +70,9 @@ const PAGE_SNAPSHOT_EXPRESSION = `(() => {
     otherOffersText: null,
     bodySnippet: '',
     coarseCity: null,
-    loggedInGuess: null
+    loggedInGuess: null,
+    bestPriceDom: null,
+    allCouponCodes: []
   };
   try {
     const scripts = document.querySelectorAll('script[type="application/ld+json"]');
@@ -102,6 +112,70 @@ const PAGE_SNAPSHOT_EXPRESSION = `(() => {
     const hasSignOut = /\\b(sign\\s*out|logout|my\\s*account|my\\s*orders)\\b/i.test(headerText);
     if (hasSignOut) out.loggedInGuess = true;
     else if (hasSignIn) out.loggedInGuess = false;
+  } catch (e) {}
+  try {
+    const codeTexts = [];
+    const codeEls = document.querySelectorAll('[class*="codeText"]');
+    for (const el of codeEls) {
+      const raw = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (!raw) continue;
+      const m = raw.match(/\\bCODE\\s*:\\s*([A-Z0-9_-]+)/i);
+      const candidate = m ? m[1] : raw.replace(/^CODE\\s*:\\s*/i, '').trim();
+      if (candidate && !codeTexts.includes(candidate)) codeTexts.push(candidate);
+    }
+    out.allCouponCodes = codeTexts;
+    const bestEl = document.querySelector('[data-qa="pdp-best-price-v2"]');
+    if (bestEl) {
+      const rawText = (bestEl.innerText || bestEl.textContent || '').replace(/\\s+/g, ' ').trim();
+      const toNum = (s) => {
+        if (s === null || s === undefined) return null;
+        const m = String(s).match(/([\\d,]+(?:\\.\\d+)?)/);
+        if (!m) return null;
+        const n = Number(m[1].replace(/,/g, ''));
+        return Number.isFinite(n) ? n : null;
+      };
+      let price = null;
+      const amountEl = bestEl.querySelector('[class*="amount"]');
+      if (amountEl) price = toNum(amountEl.innerText || amountEl.textContent || '');
+      if (price === null) {
+        const priceEl = bestEl.querySelector('[class*="price"], [data-qa*="price"]');
+        if (priceEl) price = toNum(priceEl.innerText || priceEl.textContent || '');
+      }
+      if (price === null) {
+        const m = rawText.match(/(?:[A-Z]{3}\\s*)([\\d,]+(?:\\.\\d+)?)/);
+        if (m) price = toNum(m[1]);
+      }
+      if (price === null) {
+        const m = rawText.match(/([\\d,]+(?:\\.\\d+)?)(?!\\s*%)/);
+        if (m) price = toNum(m[1]);
+      }
+      let save = null;
+      const saveMatch = rawText.match(/Save\\s+(?:[A-Z]{3}\\s*)?([\\d,]+(?:\\.\\d+)?)/i);
+      if (saveMatch) {
+        const n = Number(saveMatch[1].replace(/,/g, ''));
+        if (Number.isFinite(n)) save = n;
+      }
+      let couponCode = null;
+      const codeEl = bestEl.querySelector('[class*="codeText"]');
+      if (codeEl) {
+        const t = (codeEl.innerText || codeEl.textContent || '').replace(/\\s+/g, ' ').trim();
+        const m = t.match(/\\bCODE\\s*:\\s*([A-Z0-9_-]+)/i) || t.match(/^([A-Z0-9_-]+)$/);
+        if (m) couponCode = m[1];
+        else if (t) couponCode = t.replace(/^CODE\\s*:\\s*/i, '').trim() || null;
+      }
+      if (!couponCode) {
+        const m = rawText.match(/\\bCODE\\s*:\\s*([A-Z0-9_-]+)/i);
+        if (m) couponCode = m[1];
+      }
+      out.bestPriceDom = {
+        text: rawText.slice(0, 1000) || null,
+        price,
+        save,
+        couponCode,
+        note: rawText.slice(0, 300) || null,
+        allCouponCodes: codeTexts.slice()
+      };
+    }
   } catch (e) {}
   return out;
 })()`;
@@ -146,7 +220,10 @@ export class NoonSession {
   }
 
   async connect() {
-    if (this.connected && this.client) return;
+    if (this.isHealthy()) return;
+    if (this.client || this.closed) {
+      await this.#resetStaleConnection();
+    }
     let resolved;
     try {
       resolved = await resolveOrLaunchCdp(this.cdpOptions);
@@ -270,6 +347,13 @@ export class NoonSession {
       client.on('Network.responseReceived', onResponse),
       client.on('Network.loadingFinished', onFinished),
     ];
+    if (typeof client.onClose === 'function') {
+      this.persistentListeners.push(
+        client.onClose(() => {
+          this.#markDisconnected();
+        }),
+      );
+    }
     await client.send(
       'Network.enable',
       { maxTotalBufferSize: 52428800, maxResourceBufferSize: 10485760 },
@@ -280,13 +364,122 @@ export class NoonSession {
     this.connected = true;
   }
 
+  isHealthy() {
+    if (!this.connected || this.closed || !this.client) return false;
+    if (typeof this.client.isConnected === 'function') {
+      return Boolean(this.client.isConnected());
+    }
+    return this.client.connected !== false && this.client.closed !== true;
+  }
+
+  #markDisconnected() {
+    this.connected = false;
+    this.client = null;
+    this.targetId = null;
+    this.sessionId = null;
+    this.currentSite = null;
+    this.siteContexts.clear();
+  }
+
+  async #resetStaleConnection() {
+    const listeners = this.persistentListeners;
+    this.persistentListeners = [];
+    for (const off of listeners) {
+      try {
+        if (typeof off === 'function') off();
+      } catch {
+        // ignore stale listener cleanup errors
+      }
+    }
+    const client = this.client;
+    if (client && typeof client.close === 'function') {
+      try {
+        await client.close();
+      } catch {
+        // ignore best-effort close errors
+      }
+    }
+    this.client = null;
+    this.targetId = null;
+    this.sessionId = null;
+    this.connected = false;
+    this.currentSite = null;
+    this.siteContexts.clear();
+    this.pendingHeaderCapture = null;
+    this.pageCapture = null;
+    this.closed = false;
+  }
+
+  async #withReconnectLocked(operationName, fn) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
+        throw err;
+      }
+      const isDisconnect =
+        isCdpDisconnectError(err) ||
+        (err instanceof NoonToolError &&
+          err.code === ERROR_CODES.SITE_SWITCH_FAILED &&
+          isCdpDisconnectError(err));
+      if (!isDisconnect) throw err;
+      const previousWsUrl = this.resolvedCdp?.wsUrl || null;
+      this.logger('[noon-session] CDP disconnected, reconnecting once...');
+      try {
+        await this.#resetStaleConnection();
+        await this.connect();
+      } catch (reconnectErr) {
+        if (
+          reconnectErr instanceof NoonToolError &&
+          reconnectErr.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED
+        ) {
+          throw reconnectErr;
+        }
+        throw new NoonToolError(
+          ERROR_CODES.CHROME_NOT_READY,
+          `Chrome CDP connection was lost during ${operationName}: ${reconnectErr?.message || reconnectErr}`,
+          'Run "noon browser start" (or call noon_browser_start) to ensure the isolated Chrome on port 9333 is running, then retry.',
+          { operation: operationName, previousWsUrl },
+        );
+      }
+      try {
+        return await fn();
+      } catch (retryErr) {
+        if (
+          retryErr instanceof NoonToolError &&
+          retryErr.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED
+        ) {
+          throw retryErr;
+        }
+        const retryDisconnect =
+          isCdpDisconnectError(retryErr) ||
+          (retryErr instanceof NoonToolError &&
+            retryErr.code === ERROR_CODES.SITE_SWITCH_FAILED &&
+            isCdpDisconnectError(retryErr));
+        if (retryDisconnect) {
+          throw new NoonToolError(
+            ERROR_CODES.CHROME_NOT_READY,
+            `Chrome CDP connection was lost during ${operationName}: ${retryErr.message}`,
+            'Run "noon browser start" (or call noon_browser_start) to ensure the isolated Chrome on port 9333 is running, then retry.',
+            { operation: operationName, previousWsUrl },
+          );
+        }
+        throw retryErr;
+      }
+    }
+  }
+
   async #ensureConnected() {
-    if (!this.connected || !this.client) {
+    if (!this.isHealthy()) {
+      await this.#resetStaleConnection();
       await this.connect();
     }
   }
 
   async #evaluate(expression, { awaitPromise = false } = {}) {
+    if (!this.client) {
+      throw new Error('CDP client not connected');
+    }
     const result = await this.client.send(
       'Runtime.evaluate',
       {
@@ -402,7 +595,11 @@ export class NoonSession {
   }
 
   async ensureSiteContext(siteKey) {
-    return this.#runExclusive(() => this.#ensureSiteContextLocked(siteKey));
+    return this.#runExclusive(() =>
+      this.#withReconnectLocked('ensureSiteContext', () =>
+        this.#ensureSiteContextLocked(siteKey),
+      ),
+    );
   }
 
   async #throttleLocked() {
@@ -413,7 +610,8 @@ export class NoonSession {
   }
 
   async fetchApiJson({ site, url, method = 'GET', headers = {}, body = null }) {
-    return this.#runExclusive(async () => {
+    return this.#runExclusive(() =>
+      this.#withReconnectLocked('fetchApiJson', async () => {
       const siteConfig = resolveSite(site);
       if (!isNoonUrl(url)) {
         throw new NoonToolError(
@@ -549,11 +747,13 @@ export class NoonSession {
           cachedHeaders: { ...context.cachedHeaders },
         },
       };
-    });
+      }),
+    );
   }
 
   async loadPageSnapshot({ site, url, waitMs = 2200 } = {}) {
-    return this.#runExclusive(async () => {
+    return this.#runExclusive(() =>
+      this.#withReconnectLocked('loadPageSnapshot', async () => {
       const siteConfig = resolveSite(site);
       if (!isNoonUrl(url)) {
         throw new NoonToolError(ERROR_CODES.INVALID_ARGS, `Refusing to load non-Noon URL: ${url}`);
@@ -639,13 +839,21 @@ export class NoonSession {
           coarseCity: snapshot.coarseCity || null,
           loggedInGuess:
             snapshot.loggedInGuess === true ? true : snapshot.loggedInGuess === false ? false : null,
+          bestPriceDom:
+            snapshot.bestPriceDom && typeof snapshot.bestPriceDom === 'object'
+              ? sanitizeJson(snapshot.bestPriceDom)
+              : null,
+          allCouponCodes: Array.isArray(snapshot.allCouponCodes)
+            ? sanitizeJson(snapshot.allCouponCodes)
+            : [],
           capturedNetworkJson: sanitizeJson(capture.bodies),
         };
       } finally {
         offFailed();
         if (this.pageCapture === capture) this.pageCapture = null;
       }
-    });
+      }),
+    );
   }
 
   async close() {

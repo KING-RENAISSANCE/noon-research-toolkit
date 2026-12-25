@@ -23,7 +23,7 @@
    - **Supermall/Rocket 筛选子集 vs 全量类目**：本次 Layer 1 轻交互点击了「Direct from brand（Supermall 60分钟达）」，触发的列表 XHR 带有 `f[fulfillment][]=rocket` 参数，因此该子集 `nbHits = 154, nbPages = 4`；而页面原始分页链接显示**全量 `data-storage` 类目超过 50 页（约 2,500–3,000+ SKU）**。二期采集时只需去掉 `f[fulfillment][]=rocket`（或分别按 `rocket` / `express` / `global` 过滤）即可拉取全类目。
    - **广告位重复导致 SKU 去重必做**：前 2 页共返回 **123 条**记录（第 1 页 62 条、第 2 页 61 条），其中包含 **24 条广告位（`is_ad: true`，占比 19.5%）**，去重后实际唯一 SKU 为 **104 个**（19 个广告品在自然坑位或跨页重复出现）。做市场份额/价格带统计前必须按 `is_ad` 分离或按 `sku` 去重。
    - **`facets[].data[].count` 当前全为 `0`**：Noon 现网列表接口的筛选器只返回枚举值与过滤 `code`（如品牌、卖家 ID `p_9404`、新品时间窗），不返回各枚举项的计数（`count: 0`）；精确盘子统计需看顶层 `nbHits` 或聚合翻页后的 `hits[]`。
-   - **Rocket 仓 `stock` 为微仓上限**：本批 `rocket` 子集中 119/123 条 `stock <= 5`，反映的是 60 分钟达前置仓的局部库存而非全国总库存，后续做库存差值估销需结合 Express/FBN 渠道验证。
+   - **`stock` 是区域/offer 级配额（非总库存）**：本批 `rocket` 子集中 119/123 条 `stock <= 5`；后续复核确认该配额上限（通常 1–3、封顶 <= 10、分钟级波动）跨渠道普遍适用，并非仅限 Rocket 微仓，且表示区域/offer 级库存配额而非卖家仓库总库存，也不等同于前端 `low_stock_nudge_value`（前端 “Only X left” 提示取自 `low_stock_nudge_value`）。后续做库存差值估销需结合多渠道快照验证，切勿将 `stock` 当作全国/全仓库存。
 
 ---
 
@@ -62,9 +62,9 @@
 | 调研维度 | 实测可用度 | 核心真实字段路径（来自实测样本） | 123 条样本覆盖率与实测示例 |
 |---|---|---|---|
 | **1. 商品标识与变体归组** | **极高** | `hits[].sku`、`catalog_sku`、`sku_config`（父子变体组）、`offer_code`（具体报价 ID）、`brand`、`brand_code`、`name`、`pdp_url`、`image_urls[]`、`video_config`、`wishlist_data.cat_id`（叶子类目 ID） | `sku`/`offer_code`/`name`/`pdp_url`/`image_urls` **100%**；`brand` **91.1%**（112/123）；`video_config` 9 条；唯一 SKU 104 个 |
-| **2. 定价与促销体系** | **极高** | `hits[].price`（划线价）、`sale_price`（现价）、`best_price.tag_v2.best_price`（券后最优价）、`deal_tag.text`（如 `Mega Deal`）、`discount_tag_code` / `discount_tag_title` / `discount_tag_terms` | 现价区间 **AED 19.58–2,760**（中位数 AED 152）；`best_price` **97.6%**（120/123）；`deal_tag` 16 条；满减券字段 3 条 |
+| **2. 定价与促销体系** | **极高** | `hits[].price`（划线价）、`sale_price`（现价）、`best_price.tag_v2.best_price`（**Best Price with offers** 条件性券后最优价，非历史最低价）、`deal_tag.text`（如 `Mega Deal`）、`discount_tag_code` / `discount_tag_title` / `discount_tag_terms` | 现价区间 **AED 19.58–2,760**（中位数 AED 152）；`best_price` **97.6%**（120/123，条件性券后优惠估算，非历史最低价；历史最低价窗口应看 `nudges[code="price"]`）；`deal_tag` 16 条；满减券字段 3 条 |
 | **3. 履约与 BuyBox 卖家竞争** | **高** | `hits[].store_name`（BuyBox 卖家名）、`partner_ratings_sellerlab.{positive_seller_rating, partner_rating, num_of_rating}`、`flags[]`（`rocket`/`express`/`nano`/`vat_refund_eligible`）、`estimated_delivery_date`、`facets[code="partner"]`（卖家 ID 映射） | `store_name` **100%**（前三大卖家：`noon` 33条、`Electronics Collection` 24条、`S3 TECHNOLOGY LLC` 16条）；**卖家评分 91.9%**（113/123，含历史总评分数如 `19,301`！）；PDP 可见 `"2 offers from other sellers"` / `"5 offers from other sellers"` |
-| **4. 销量代理、热度与广告位** | **极高（核心惊喜）** | `hits[].best_seller_rank`（如 `#16`）、`nudges[]`（`cbs` 细分小类目排名 / `selling_fast` / `stock_left` / `price` 30天最低价）、`is_bestseller`、`product_rating.{value, count, best_rating}`、`stock`、`low_stock_nudge_value`、`is_ad`、`ad_tag_config` | **细分 BSR 排名 69.1%**（85/123，如 `#1 in Memory Card`、`#1 in USB Flash Drives`、`#16 in Internal Solid State Drives`）；**商品评分 95.1%**（117/123）；**库存 `stock` 100%**；精准标记 **24 条广告位（`is_ad: true`）** 与 9 条 Best Seller |
+| **4. 销量代理、热度与广告位** | **极高（核心惊喜）** | `hits[].best_seller_rank`（如 `#16`）、`nudges[]`（`cbs` 细分小类目排名 / `selling_fast` / `stock_left` / `price` 30天最低价）、`is_bestseller`、`product_rating.{value, count, best_rating}`、`stock`、`low_stock_nudge_value`、`is_ad`、`ad_tag_config` | **细分 BSR 排名 69.1%**（85/123，如 `#1 in Memory Card`、`#1 in USB Flash Drives`、`#16 in Internal Solid State Drives`）；**商品评分 95.1%**（117/123）；**库存 `stock` 100% 填充（区域/offer 级配额，非卖家仓库总库存；前端 “Only X left” 看 `low_stock_nudge_value`）**；`best_price` 为条件性券后最优价（Best Price with offers，非历史最低价）；精准标记 **24 条广告位（`is_ad: true`）** 与 9 条 Best Seller |
 | **5. 类目筛选器与盘子规模** | **中高（有坑已踩明）** | `nbHits`、`nbPages`、`breadcrumbs[]`、`facets[]`（18 组筛选器：品牌 26 个、卖家 30 个、价格区间 `19–3459 AED`、容量、接口 `connection_type`、USB 代际、颜色、成色） | `nbHits`/`nbPages` 精确可用；注意 `facets[].data[].count` 现网均为 `0`，需靠翻页 `hits[]` 或单条件请求 `nbHits` 统计份额 |
 | **6. 商品详情与规格参数** | **中** | 列表页 `hits[].plp_specifications`（本次为空 `{}`）；PDP `ssr.ldJson[Product].additionalProperty[]`（如 `Storage Capacity: 4 TB`）、`description`、`model`、`manufacturer`、`color`；PDP 推荐流 `pdp/carousels` | 列表标题已高度结构化（含容量/接口/读写速度/型号）；完整全量参数表需解析 PDP 页面 DOM 或 `_serverFn` 载荷 |
 | **7. 买家评价与 VOC** | **极高** | `POST /_vs/mp/mp-trust-api/product-reviews/sku/images-list`：`images[].{sku, rating, title, comment, language, titleTranslation, commentTranslation, updatedAt, helpfulCount, isVerifiedPurchase, productGroupVariant[]}` + `ai-summary/get` + LD+JSON `review[]` | **实测自带阿语→英语翻译**（如 `commentTranslation` 指出三星 SSD 假货辨别痛点与推荐官方 `noon` 自营！）、精确关联到变体（`Storage Capacity: 500 GB`）及是否已验证购买 |
@@ -118,7 +118,7 @@
 - **样本规模**：123 行记录（含 24 条广告位、99 条自然位；去重后 104 个唯一 SKU），已全部落盘至 `exports/data-storage-sample.csv`（UTF-8 BOM）与 `exports/data-storage-sample.xlsx`（3 个 Sheet）。
 - **品牌头部集中度（前 2 页按曝光条数）**：SanDisk（37 条，30.1%）断层第一，其次 Faster（14）、Samsung（12）、WD（10）、Lexar（10）、M.A&F's（7）、Tangem（6）、Seagate（4）。
 - **卖家格局（BuyBox）**：Noon 官方自营（`noon`，33 条，26.8%）居首，其次 `Electronics Collection`（24）、`S3 TECHNOLOGY LLC`（16，19,301 条店铺评价的老牌大卖）、`Faster`（14）。
-- **价格带**：AED 19.58 – AED 2,760，中位数 **AED 152**；97.6% 带有 `best_price` 券后最优价标签，16 款带 `Mega Deal` 等大促标签。
+- **价格带**：AED 19.58 – AED 2,760，中位数 **AED 152**；97.6% 带有 `best_price` 条件性券后优惠标签（Best Price with offers，非历史最低价），16 款带 `Mega Deal` 等大促标签。
 
 ---
 
