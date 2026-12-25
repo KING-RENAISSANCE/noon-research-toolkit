@@ -31,14 +31,16 @@ import {
   fetchPdp,
   fetchPdpBatch,
   fetchReviews,
+  fetchReviewsBatch,
 } from '../src/core/noon-api.mjs';
 import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs';
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile, trimFacetsForInline } from '../src/core/exporters.mjs';
 import { downloadProductImages } from '../src/core/image-downloader.mjs';
+import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.4.0';
+let VERSION = '1.5.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -700,14 +702,19 @@ server.registerTool(
 server.registerTool(
   'noon_reviews',
   {
-    description: 'Fetch product reviews (with server translations) and optional AI review summary for a SKU.',
+    description: 'Fetch product reviews (with server translations) and optional AI review summary for a SKU. mode=full reads the TanStack Router reviewLoaderData SSR page (full written reviews, multi-page, variant attribution); mode=images reads the trust-api images-list endpoint (photo-only reviews).',
     inputSchema: {
       sku: z.string().describe('Noon SKU'),
       site: z.string().optional(),
+      mode: z.enum(['full', 'auto', 'ssr', 'images']).optional().describe('Review source mode: full (default; auto/ssr alias full) or images (photo-only trust API)'),
+      page: z.coerce.number().int().min(1).optional().describe('1-based start page (default 1)'),
+      pages: z.coerce.number().int().min(1).max(20).optional().describe('Pages to fetch 1..20 (default 1)'),
+      allPages: z.boolean().optional().describe('Fetch up to 20 pages and stop early when pagination ends'),
+      imagesOnly: z.boolean().optional().describe('Filter full-mode reviews to reviews with images'),
       ratings: z.string().optional().describe('Comma-separated ratings, e.g. "1,2,3"'),
       verifiedOnly: z.boolean().optional(),
       sort: z.string().optional().describe('Review sort: time, high, low, helpful (default time)'),
-      grouped: z.boolean().optional().describe('Group variant reviews (default true)'),
+      grouped: z.boolean().optional().describe('Group variant reviews (default true for single SKU)'),
       withAiSummary: z.boolean().optional(),
       inlineLimit: catalogShape.inlineLimit,
       outPath: catalogShape.outPath,
@@ -720,6 +727,11 @@ server.registerTool(
       const result = await fetchReviews(session, {
         site: args.site,
         sku: args.sku,
+        mode: args.mode ?? 'full',
+        page: args.page,
+        pages: args.pages,
+        allPages: Boolean(args.allPages),
+        imagesOnly: Boolean(args.imagesOnly),
         ratings: args.ratings,
         verifiedOnly: Boolean(args.verifiedOnly),
         sort: args.sort,
@@ -727,6 +739,170 @@ server.registerTool(
         withAiSummary: Boolean(args.withAiSummary),
       });
       const { data, savedTo } = await truncateListResult(result, 'reviews', args, 'reviews');
+      return { data, metaExtra: { savedTo } };
+    }),
+);
+
+server.registerTool(
+  'noon_reviews_batch',
+  {
+    description: 'Fetch reviews for many SKUs sequentially (mode=full full-text SSR or mode=images photo-only), with resumable NDJSON checkpointing, per-SKU summary/review flattening, WAF 0-retry partial export, and 3-sheet XLSX (Summary/Reviews/Meta) or JSON/CSV export.',
+    inputSchema: {
+      skus: z.array(z.string()).optional().describe('Array of SKUs or Noon product URLs'),
+      inputPath: z.string().optional().describe('Path to a .txt/.csv/.json batch SKU file'),
+      site: z.string().optional(),
+      mode: z.enum(['full', 'auto', 'ssr', 'images']).optional().describe('Review mode (default full; auto/ssr alias full; images = photo-only)'),
+      grouped: z.boolean().optional().describe('Group variant reviews (default false for batch)'),
+      page: z.coerce.number().int().min(1).optional(),
+      pages: z.coerce.number().int().min(1).max(20).optional(),
+      allPages: z.boolean().optional(),
+      ratings: z.string().optional().describe('Comma-separated ratings, e.g. "1,2,3"'),
+      verifiedOnly: z.boolean().optional(),
+      imagesOnly: z.boolean().optional(),
+      sort: z.string().optional().describe('Review sort: time, high, low, helpful'),
+      withAiSummary: z.boolean().optional(),
+      checkpointPath: z.string().optional().describe('NDJSON checkpoint path for resume'),
+      resume: z.boolean().optional().describe('Resume from checkpointPath when present (default true)'),
+      inlineLimit: catalogShape.inlineLimit,
+      outPath: catalogShape.outPath,
+      format: catalogShape.format,
+    },
+  },
+  async (args) =>
+    toolHandler('reviews batch', args, async () => {
+      const session = await getSession();
+      const inlineLimit = clampInlineLimit(args.inlineLimit);
+      const doExport = async (batchResult) => {
+        const resolved = path.resolve(String(args.outPath));
+        const format = guessFormat(args.format, args.outPath);
+        const meta = {
+          ...buildExportMeta('reviews batch', batchResult, args),
+          savedTo: resolved,
+          summaryRowCount: (batchResult.summaryRows || []).length,
+          reviewRowCount: (batchResult.reviewRows || []).length,
+        };
+        if (format === 'json') {
+          await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
+          await fs.promises.writeFile(
+            resolved,
+            JSON.stringify(
+              {
+                meta,
+                summaryRows: batchResult.summaryRows || [],
+                reviewRows: batchResult.reviewRows || [],
+                reviewRowCount: (batchResult.reviewRows || []).length,
+              },
+              null,
+              2,
+            ),
+            'utf8',
+          );
+          return resolved;
+        }
+        if (format === 'csv') {
+          const exported = await exportDataToFile(args.outPath, batchResult.summaryRows || [], {
+            format,
+            sheetName: 'Summary',
+            meta,
+          });
+          return exported.savedTo;
+        }
+        const exported = await exportDataToFile(args.outPath, batchResult.summaryRows || [], {
+          format,
+          sheetName: 'Summary',
+          extraSheets: [{ name: 'Reviews', rows: batchResult.reviewRows || [] }],
+          meta,
+        });
+        return exported.savedTo;
+      };
+      let result;
+      try {
+        result = await fetchReviewsBatch(session, {
+          site: args.site,
+          skus: args.skus,
+          inputPath: args.inputPath,
+          mode: args.mode ?? 'full',
+          grouped: args.grouped ?? false,
+          page: args.page,
+          pages: args.pages,
+          allPages: Boolean(args.allPages),
+          ratings: args.ratings,
+          verifiedOnly: Boolean(args.verifiedOnly),
+          imagesOnly: Boolean(args.imagesOnly),
+          sort: args.sort,
+          withAiSummary: Boolean(args.withAiSummary),
+          checkpointPath: args.checkpointPath,
+          resume: args.resume,
+        });
+      } catch (err) {
+        const partial = err?.details?.partialResult;
+        if (
+          err instanceof NoonToolError &&
+          err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED &&
+          partial
+        ) {
+          let savedTo = null;
+          if (
+            args.outPath &&
+            ((partial.summaryRows?.length ?? 0) > 0 || (partial.reviewRows?.length ?? 0) > 0)
+          ) {
+            savedTo = await doExport(partial);
+          }
+          throw new NoonToolError(err.code, err.message, err.remediation, {
+            ...(err.details && typeof err.details === 'object' ? err.details : {}),
+            savedTo,
+            checkpointPath: partial.checkpointPath ?? args.checkpointPath ?? null,
+          });
+        }
+        throw err;
+      }
+      let savedTo = null;
+      if (args.outPath) savedTo = await doExport(result);
+      const summaryRows = result.summaryRows || [];
+      const reviewRows = result.reviewRows || [];
+      const data = {
+        ...result,
+        totalRows: summaryRows.length,
+        inlineLimit,
+        previewCount: Math.min(summaryRows.length, inlineLimit),
+        truncated: summaryRows.length > inlineLimit,
+        summaryRows: summaryRows.slice(0, inlineLimit),
+        reviewRows: reviewRows.slice(0, inlineLimit),
+        summaryRowCount: summaryRows.length,
+        reviewRowCount: reviewRows.length,
+      };
+      if (savedTo) data.savedTo = savedTo;
+      return { data, metaExtra: { savedTo } };
+    }),
+);
+
+server.registerTool(
+  'noon_fx',
+  {
+    description: 'Fetch a CNY FX rate without Chrome: Bank of China WHPJ (spot_buy/spot_sell/boc_conversion/cash_buy/cash_sell) with automatic jsDelivr mid-market fallback when a currency is not listed on BOC. Respects explicit proxy or system HTTPS_PROXY/HTTP_PROXY/ALL_PROXY; aborts on HTTP 403/429 with WAF_OR_CAPTCHA_BLOCKED and 0 retries.',
+    inputSchema: {
+      pair: z.string().optional().describe('Currency pair: AED/CNY, AED-CNY, AED_CNY, AEDCNY (default AED/CNY)'),
+      base: z.string().optional().describe('Base currency ISO code (3 letters)'),
+      quote: z.string().optional().describe('Quote currency ISO code (default CNY when base is given)'),
+      site: z.string().optional().describe('Noon site used to infer base currency when base/pair omitted'),
+      source: z.enum(['auto', 'boc', 'jsdelivr']).optional().describe('Rate source (default auto: BOC first for CNY pairs, jsDelivr fallback)'),
+      quoteType: z.enum(['spot_sell', 'spot_buy', 'boc_conversion', 'cash_sell', 'cash_buy']).optional().describe('BOC quote column (default spot_sell)'),
+      outPath: catalogShape.outPath,
+      format: catalogShape.format,
+    },
+  },
+  async (args) =>
+    toolHandler('fx', args, async () => {
+      const data = await fetchFxRate({
+        pair: args.pair,
+        base: args.base,
+        quote: args.quote,
+        site: args.site,
+        source: args.source || 'auto',
+        quoteType: args.quoteType || 'spot_sell',
+      });
+      const { savedTo } = await exportSingleResult(data, args, 'fx', 'Fx');
+      if (savedTo) data.savedTo = savedTo;
       return { data, metaExtra: { savedTo } };
     }),
 );

@@ -2,13 +2,19 @@
 
 将下方代码块完整复制发给任意支持终端或 MCP 的 AI Agent（如 WorkBuddy、Antigravity、Claude Code、Codex、Cursor、OpenClaw 等），即可自动完成克隆、依赖安装、单元测试、客户端精准接入与隔离 Chrome 活体自检。
 
-> **v1.4.0 新增能力（安装后即可使用）**
+> **v1.5.0 新增能力（安装后即可使用）**
+> - **评论双模式（`noon reviews --mode full|images` / `noon_reviews`）**：`full`（默认，`auto`/`ssr` 归一化为 `full`）经 TanStack Router `reviewLoaderData` 抓全量文字评论（`page` / `pages 1..20` / `--all-pages`，跨页按 `uid` 去重，变体归因 `variant_label` / `variant_attributes` / `attribution_source` / `variantBreakdown`）；`images` 调 `images-list` 只取带图评论并按 `uid` 合并去重 photo row；`grouped=true/false`（`--grouped` / `--no-grouped`）区分系列级与变体级评论口径（精确 `variantCommentCount`）。Noon 星级是系列/变体共享（family-level），不要当作单个 SKU 独立评分或跨变体相加。
+> - **批量评论（第 18 个 MCP 工具 `noon_reviews_batch`）**：`noon reviews --batch <file>` 支持 `.txt`/`.csv`/`.json`/`--skus`，批量默认 `grouped=false`，NDJSON checkpoint 断点续跑；输出 `summaryRows` 与 `reviewRows`；WAF 立即中止（0 重试）并附带 `partialResult`，3 表 XLSX `Summary` / `Reviews` / `Meta`、JSON `{ meta, summaryRows, reviewRowCount }`、CSV `summaryRows`。
+> - **汇率（第 19 个 MCP 工具 `noon_fx`，零 Chrome）**：`noon fx AED/CNY` 纯 HTTPS 调中行 WHPJ（支持 `--source auto|boc|jsdelivr`、`--quote-type spot_sell|spot_buy|boc_conversion|cash_sell|cash_buy`），`SAR/CNY`、`CNY/AED` 取倒数正常反算；`EGP/CNY` 等未挂牌币种在 `auto` 下回退 jsDelivr 并标注 `fallbackFrom: "boc"` / `fallbackReason: "currency_not_listed_on_boc"`；遵循显式 `--proxy` 或 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`，HTTP 403/429 立即 `WAF_OR_CAPTCHA_BLOCKED`（0 重试）。
+> - **CLI 回退（Round 2 §0）**：如果 `noon` 不在 PATH（`where noon` / `which noon` 查不到），先定位克隆的仓库目录并直接运行 `node <toolkit-dir>/bin/noon.mjs ...`，同时检查是否已 `npm link`。
+>
+> **v1.4.0 能力（继续保留）**
 > - **PDP 批量字段对齐**：`noon pdp --batch` / `noon_pdp_batch` 新增 `best_seller_rank`、`image_url`、`description`、`feature_bullets`、`ai_overview`、`best_price_stackable` 等列；券后价 `bestPriceWithOffers.stackable: false`（`stackable` 单券不可叠加）。
 > - **类目深翻页与精确标题**：类目支持 `pages: 1..50` + `startPage`（搜索仍 1..10）；`exactTitle` / `--exact-title` 词边界过滤（如 `msata|ngff`）；输出 `bsrCoveragePct` / `ratedCoveragePct`。
 > - **MCP facet 精简**：内联默认用 `facetSummary` 替代原始 `facets`（`facetsOmittedInline: true`），需要完整 facets 时传 `includeFacets: true`；`outPath` 完整导出保留完整 facets。
 > - **图片下载器（第 17 个 MCP 工具）**：`noon images` / `noon_download_images` 遵循系统/本机代理下载 Noon CDN 图片并断点续跑，支持 `--embed-xlsx` 生成缩略图 Excel；仅允许 HTTPS nooncdn.com / noon.com，遇 WAF 403/429 立即停止 0 重试；不需要启动 Chrome。
 > - **真实数据 caveat**：长尾列表可能缺品牌/评分（用 pdp_batch 补全）、卖家 specs 有脏值及 1000/1024 换算、`Generic` 可能掩盖小品牌、BSR 仅头部可见且受 `sweepSorts` / `rank_on_page` 影响。
-> - **Skill 文件夹提示**：skill 目录（如 `~/.workbuddy/skills/noon-research/`）只包含 `SKILL.md`，不包含 `bin/noon.mjs`；不要到 skill 文件夹里寻找或执行 `node <skill-dir>/bin/noon.mjs`，请使用全局 `noon` 或 17 个已挂载 MCP 工具。
+> - **Skill 文件夹提示**：skill 目录（如 `~/.workbuddy/skills/noon-research/`）只包含 `SKILL.md`，不包含 `bin/noon.mjs`；不要到 skill 文件夹里寻找或执行 `node <skill-dir>/bin/noon.mjs`，请使用全局 `noon` 或 19 个已挂载 MCP 工具（v1.4.0 为 17 个，v1.5.0 新增 `noon_reviews_batch` 与 `noon_fx`）。
 >
 > **v1.3.0 能力与语义修正（继续保留）**
 > - **`stock` 重要 caveat**：API `stock` 是区域/offer 级库存配额（regional/offer-level quota，通常 1–3，capped at 10，分钟级 fluctuate minute-to-minute，NOT total seller warehouse stock），**不是**卖家仓库总库存；前端 `"Only X left"` 来自 `low_stock_nudge_value`，两者不要混用。
@@ -18,7 +24,7 @@
 > - **多报价与本地排序**：`--keep-offers`（MCP `keepOffers`）保留同 SKU 多卖家报价并输出 `offer_count_in_listing` / `seen_offer_codes` / `multiOfferSkuCount` / `hitsPerPageObserved`；`--rank-by` / `--top`（MCP `rankBy` / `top`）本地排序取 Top N。
 > - **快照可比性与同日替换**：`snapshot diff` 输出 `comparable` / `comparabilityWarnings`；`snapshot save --replace-today`（MCP `replaceSameDay`）替换同日 run 并返回 `replacedRunIds`。
 > - **历史 30 天不回填 caveat**：Noon 历史窗口只是服务端当前状态标签/筛选器，本地 SQLite 快照无法回填过去 30 天历史（historical 30-day no-backfill），需从首次采集起持续累积。
-> - 兼容保留 v1.2 能力：官方品牌字典/`brand_source`、共享评论池去重评分、`coveragePct` / `--sweep-sorts`、快速 v3 PDP API 与可断点续跑 `noon pdp --batch`（4 表 XLSX），v1.4.0 MCP 共 17 个工具。
+> - 兼容保留 v1.2 能力：官方品牌字典/`brand_source`、共享评论池去重评分、`coveragePct` / `--sweep-sorts`、快速 v3 PDP API 与可断点续跑 `noon pdp --batch`（4 表 XLSX），v1.5.0 MCP 共 19 个工具。
 
 ````markdown
 请帮我在这台电脑上安装并配置 `noon-research-toolkit`（Noon 阿联酋/沙特/埃及多站电商调研 CLI + MCP + Skill 工具包），Git 仓库地址：https://github.com/KING-RENAISSANCE/noon-research-toolkit.git
@@ -33,7 +39,7 @@
    - `git clone https://github.com/KING-RENAISSANCE/noon-research-toolkit.git` 到合适目录（如 `~/noon-research-toolkit`）并进入目录（若目录已存在则 `git pull` 更新到最新）。
    - 执行 `npm install`（沿用本机现有网络环境，无需额外配置代理）。
    - 执行 `npm test`，确认全部离线单元测试通过（0 fail）。
-   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON 且包含 `noon images`、`--start-page`、`--exact-title`（v1.4.0，MCP 共 17 个工具）。
+   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON 且包含 `noon images`、`--start-page`、`--exact-title`、`noon reviews --mode full|images`、`noon reviews --batch`、`noon fx`（v1.5.0，MCP 共 19 个工具；若 `noon` 不在 PATH，先 `where noon` / `which noon` 检查 `npm link`，或直接运行 `node <toolkit-dir>/bin/noon.mjs ...`）。
 
 3. **仅针对本机实际已安装的 Agent 客户端接入 Skill / MCP（未安装的客户端一律跳过，严禁为不存在的软件创建配置目录！）**
    - **先探测**：只检查以下目录是否已存在，不存在则跳过并说明“未安装，已跳过”：
@@ -65,6 +71,6 @@
        3. **阿联酋 / 沙特 / 埃及三站跨国对比**（类目或关键词均可）
        4. **扒竞品评论与差评痛点（VOC）**（强调：直接贴 SKU 或商品链接，自带阿语→英语翻译 + AI 摘要）
        5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离；同日重复采集可用 `snapshot save --replace-today`，`snapshot diff` 会提示 `comparable` / `comparabilityWarnings`）
-     - 另可提示：如需批量下载商品图片并生成带缩略图 Excel，可直接说「用 noon-research 下载这些商品的图片并生成缩略图表格」（`noon images` / `noon_download_images` + `--embed-xlsx`，不需要启动 Chrome；类目翻页支持 `pages: 1..50` 与 `startPage`，精确标题用 `exactTitle`，MCP 内联 facet 用 `facetSummary`，券后价 `stackable: false`）。
+     - 另可提示：如需批量下载商品图片并生成带缩略图 Excel，可直接说「用 noon-research 下载这些商品的图片并生成缩略图表格」（`noon images` / `noon_download_images` + `--embed-xlsx`，不需要启动 Chrome；类目翻页支持 `pages: 1..50` 与 `startPage`，精确标题用 `exactTitle`，MCP 内联 facet 用 `facetSummary`，券后价 `stackable: false`）；评论支持 `noon reviews --mode full|images`、`--no-grouped`、`--page`/`--pages 1..20`/`--all-pages` 与批量 `noon reviews --batch` / `noon_reviews_batch`（3 表 XLSX `Summary`/`Reviews`/`Meta`）；查汇率可用零 Chrome 的 `noon fx AED/CNY` / `noon_fx`（中行 WHPJ，未挂牌币种自动回退 jsDelivr）。
      - 最后用 3 句防呆提示收尾：① 提问时带上「用 noon-research」或直接贴 Noon 链接最稳；② 专用 Chrome 窗口（独立于主浏览器）如果不小心关了，直接让你「启动 noon 专用浏览器」即可；③ 以后想更新工具，直接让你去仓库目录 `git pull` 并跑 `npm test`。
 ````

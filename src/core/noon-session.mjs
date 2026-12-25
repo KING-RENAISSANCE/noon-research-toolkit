@@ -72,7 +72,8 @@ const PAGE_SNAPSHOT_EXPRESSION = `(() => {
     coarseCity: null,
     loggedInGuess: null,
     bestPriceDom: null,
-    allCouponCodes: []
+    allCouponCodes: [],
+    reviewLoaderData: null
   };
   try {
     const scripts = document.querySelectorAll('script[type="application/ld+json"]');
@@ -175,6 +176,26 @@ const PAGE_SNAPSHOT_EXPRESSION = `(() => {
         note: rawText.slice(0, 300) || null,
         allCouponCodes: codeTexts.slice()
       };
+    }
+  } catch (e) {}
+  try {
+    const router = window.__TSR_ROUTER__;
+    const matches = router && router.state && Array.isArray(router.state.matches) ? router.state.matches : null;
+    if (matches) {
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const match = matches[i];
+        const ld = match && match.loaderData;
+        if (ld && typeof ld === 'object' && (ld.reviewList || ld.productReviews)) {
+          out.reviewLoaderData = {
+            sku: ld.sku !== undefined && ld.sku !== null ? ld.sku : null,
+            slug: ld.slug !== undefined && ld.slug !== null ? ld.slug : null,
+            offerCode: ld.offerCode !== undefined && ld.offerCode !== null ? ld.offerCode : null,
+            reviewList: ld.reviewList !== undefined && ld.reviewList !== null ? ld.reviewList : null,
+            productReviews: ld.productReviews !== undefined && ld.productReviews !== null ? ld.productReviews : null
+          };
+          break;
+        }
+      }
     }
   } catch (e) {}
   return out;
@@ -817,7 +838,10 @@ export class NoonSession {
         const snapshot = pageInfo && typeof pageInfo === 'object' ? pageInfo : {};
         const bodySnippet = String(snapshot.bodySnippet || '');
         const ldJsonList = Array.isArray(snapshot.ldJson) ? snapshot.ldJson : [];
-        const hasValidNoonStructure = ldJsonList.length > 0 || bodySnippet.length > 3000;
+        const hasValidNoonStructure =
+          ldJsonList.length > 0 ||
+          bodySnippet.length > 3000 ||
+          Boolean(snapshot.reviewLoaderData?.reviewList || snapshot.reviewLoaderData?.productReviews);
         const strictMatch = bodySnippet.slice(0, 4000).match(STRICT_PAGE_BLOCK_RE);
         if (!hasValidNoonStructure && strictMatch) {
           throw new NoonToolError(
@@ -846,6 +870,10 @@ export class NoonSession {
           allCouponCodes: Array.isArray(snapshot.allCouponCodes)
             ? sanitizeJson(snapshot.allCouponCodes)
             : [],
+          reviewLoaderData:
+            snapshot.reviewLoaderData && typeof snapshot.reviewLoaderData === 'object'
+              ? sanitizeJson(snapshot.reviewLoaderData)
+              : null,
           capturedNetworkJson: sanitizeJson(capture.bodies),
         };
       } finally {

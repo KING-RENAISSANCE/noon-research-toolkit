@@ -2605,25 +2605,424 @@ function parseRatingsInput(ratings) {
     .filter((v) => Number.isFinite(v));
 }
 
+const REVIEW_SORT_ALIASES = {
+  time: 'time',
+  recent: 'time',
+  newest: 'time',
+  high: 'high',
+  low: 'low',
+  helpful: 'helpful',
+};
+
+export function attributeReviewVariant(review, targetSku, targetVariantLabel = null) {
+  const raw = isPlainObject(review) ? review : {};
+  const rawVariants = Array.isArray(raw.productGroupVariant) ? raw.productGroupVariant : [];
+  const items = rawVariants.filter((item) => isPlainObject(item));
+  const variant_attributes = {};
+  for (const item of items) {
+    const keyRaw = item.code ?? item.title ?? null;
+    if (keyRaw === null || keyRaw === undefined || String(keyRaw).trim() === '') continue;
+    variant_attributes[String(keyRaw).trim()] = item.value ?? null;
+  }
+  const withValue = items.filter(
+    (item) => item.value !== undefined && item.value !== null && String(item.value).trim() !== '',
+  );
+  let variant_label = null;
+  let attribution_source = 'unknown';
+  if (withValue.length === 1) {
+    variant_label = String(withValue[0].value).trim();
+    attribution_source = 'variant_tag';
+  } else if (withValue.length > 1) {
+    variant_label = withValue
+      .map((item) => `${item.title || item.code || ''}: ${String(item.value).trim()}`)
+      .join('; ');
+    attribution_source = 'variant_tag';
+  } else if (raw.sku && targetSku && String(raw.sku) === String(targetSku)) {
+    variant_label = targetVariantLabel || null;
+    attribution_source = 'sku_match';
+  } else if (raw.sku && targetSku && String(raw.sku) !== String(targetSku)) {
+    variant_label = null;
+    attribution_source = 'sibling_sku_unlabeled';
+  } else {
+    variant_label = null;
+    attribution_source = 'unknown';
+  }
+  return {
+    variant_label,
+    variant_attributes,
+    attribution_source,
+    matched_target_sku: Boolean(raw.sku && targetSku && String(raw.sku) === String(targetSku)),
+  };
+}
+
+export function summarizeVariantBreakdown(reviews) {
+  const input = Array.isArray(reviews) ? reviews : [];
+  const groups = new Map();
+  for (const raw of input) {
+    if (!isPlainObject(raw)) continue;
+    const matched = Boolean(raw.matched_target_sku);
+    const sku = raw.sku ?? null;
+    const key =
+      raw.variant_label ||
+      (matched ? sku : sku ? `unlabeled:${sku}` : '(unlabeled)') ||
+      '(unlabeled)';
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        key,
+        variantLabel: raw.variant_label ?? null,
+        reviewMap: new Map(),
+        matchedTargetSkuCount: 0,
+        ratingSum: 0,
+        ratingCount: 0,
+        attributionSources: new Set(),
+      };
+      groups.set(key, group);
+    }
+    if (!group.variantLabel && raw.variant_label) group.variantLabel = raw.variant_label;
+    const identity =
+      raw.uid !== undefined && raw.uid !== null && String(raw.uid) !== ''
+        ? `uid:${raw.uid}`
+        : raw.id !== undefined && raw.id !== null && String(raw.id) !== ''
+          ? `id:${raw.id}`
+          : `${sku || ''}|${raw.updatedAt || ''}|${raw.rating ?? ''}|${raw.title || ''}|${raw.comment || ''}`;
+    if (group.reviewMap.has(identity)) continue;
+    group.reviewMap.set(identity, raw);
+    if (matched) group.matchedTargetSkuCount += 1;
+    const rating = toNumberOrNull(raw.rating);
+    if (rating !== null) {
+      group.ratingSum += rating;
+      group.ratingCount += 1;
+    }
+    if (raw.attribution_source) group.attributionSources.add(String(raw.attribution_source));
+  }
+  const out = [];
+  for (const group of groups.values()) {
+    out.push({
+      key: group.key,
+      variantLabel: group.variantLabel,
+      reviewCount: group.reviewMap.size,
+      matchedTargetSkuCount: group.matchedTargetSkuCount,
+      avgRating:
+        group.ratingCount > 0
+          ? Math.round((group.ratingSum / group.ratingCount) * 100) / 100
+          : null,
+      attributionSources: Array.from(group.attributionSources).sort(),
+    });
+  }
+  out.sort((a, b) => {
+    if (b.reviewCount !== a.reviewCount) return b.reviewCount - a.reviewCount;
+    return String(a.key).localeCompare(String(b.key));
+  });
+  return out;
+}
+
+function slugifyProductTitle(value) {
+  const slug = String(value ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return slug || 'product';
+}
+
+function variantLabelFromTags(tags) {
+  const items = Array.isArray(tags)
+    ? tags.filter(
+        (item) =>
+          isPlainObject(item) &&
+          item.value !== undefined &&
+          item.value !== null &&
+          String(item.value).trim() !== '',
+      )
+    : [];
+  if (!items.length) return null;
+  if (items.length === 1) return String(items[0].value).trim();
+  return items
+    .map((item) => `${item.title || item.code || ''}: ${String(item.value).trim()}`)
+    .join('; ');
+}
+
+function normalizeReviewBreakdown(raw) {
+  const byRating = new Map();
+  const addEntry = (ratingRaw, entry) => {
+    const rating = toNumberOrNull(ratingRaw);
+    if (rating === null) return;
+    const source = isPlainObject(entry) ? entry : {};
+    const count = toNumberOrNull(source.count ?? source.reviewCount ?? source.total ?? source.value);
+    const commentCount = toNumberOrNull(
+      source.commentCount ?? source.comment_count ?? source.comments ?? source.withComments,
+    );
+    const weightedRating = toNumberOrNull(source.weightedRating ?? source.weighted_rating);
+    byRating.set(rating, { rating, count, commentCount, weightedRating });
+  };
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      if (!isPlainObject(entry)) continue;
+      const ratingRaw =
+        entry.rating ?? entry.ratingValue ?? entry.star ?? entry.stars ?? entry.value ?? entry.key;
+      addEntry(ratingRaw, entry);
+    }
+  } else if (isPlainObject(raw)) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (isPlainObject(value)) addEntry(value.rating ?? key, value);
+      else addEntry(key, { count: value });
+    }
+  }
+  return Array.from(byRating.values()).sort((a, b) => b.rating - a.rating);
+}
+
+function buildProductReviewsFallback(productReviews) {
+  if (Array.isArray(productReviews)) {
+    return { list: productReviews, summary: null, breakdown: null, skuInfo: null, pagination: null };
+  }
+  if (isPlainObject(productReviews)) {
+    const list = Array.isArray(productReviews.list)
+      ? productReviews.list
+      : Array.isArray(productReviews.reviews)
+        ? productReviews.reviews
+        : Array.isArray(productReviews.items)
+          ? productReviews.items
+          : productReviews.rating !== undefined || productReviews.comment !== undefined
+            ? [productReviews]
+            : [];
+    return {
+      list,
+      summary: productReviews.summary ?? null,
+      breakdown: productReviews.breakdown ?? null,
+      skuInfo: productReviews.skuInfo ?? null,
+      pagination: productReviews.pagination ?? null,
+      languages: productReviews.languages ?? null,
+    };
+  }
+  return { list: [], summary: null, breakdown: null, skuInfo: null, pagination: null };
+}
+
+function normalizeFullReview(review, targetSku, targetVariantLabel) {
+  const raw = isPlainObject(review) ? review : {};
+  const uid = raw.uid ?? raw.id ?? raw.reviewId ?? null;
+  const sku = raw.sku ?? targetSku;
+  const productGroupVariant = Array.isArray(raw.productGroupVariant)
+    ? raw.productGroupVariant
+    : [];
+  const images =
+    Array.isArray(raw.imageUrlsV2) && raw.imageUrlsV2.length
+      ? raw.imageUrlsV2
+      : Array.isArray(raw.images)
+        ? raw.images
+        : [];
+  return {
+    id: uid,
+    uid,
+    sku,
+    displayName: raw.displayName ?? null,
+    rating: toNumberOrNull(raw.rating ?? raw.ratingValue),
+    title: raw.title ?? null,
+    comment: raw.comment ?? raw.body ?? raw.text ?? null,
+    language: raw.language ?? null,
+    titleTranslation: raw.titleTranslation ?? null,
+    commentTranslation: raw.commentTranslation ?? null,
+    updatedAt: raw.updatedAt ?? raw.updated_at ?? raw.date ?? null,
+    helpfulCount: toNumberOrNull(raw.helpfulCount ?? raw.helpful_count),
+    isVerifiedPurchase: Boolean(raw.isVerifiedPurchase ?? raw.verifiedPurchase),
+    isImageOnly: Boolean(raw.isImageOnly),
+    productGroupVariant,
+    images,
+    ...attributeReviewVariant({ ...raw, productGroupVariant }, targetSku, targetVariantLabel),
+  };
+}
+
+function normalizeImagesReview(review, targetSku) {
+  const raw = isPlainObject(review) ? review : {};
+  const uidRaw = raw.uid ?? raw.id ?? raw.reviewId ?? null;
+  const uid = uidRaw;
+  const productGroupVariant = Array.isArray(raw.productGroupVariant)
+    ? raw.productGroupVariant
+    : Array.isArray(raw.variants)
+      ? raw.variants
+      : [];
+  const images = [];
+  const addImage = (value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) addImage(item);
+      return;
+    }
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !images.includes(trimmed)) images.push(trimmed);
+  };
+  addImage(raw.imageUrl);
+  addImage(raw.imageUrlsV2);
+  addImage(raw.images);
+  addImage(raw.photos);
+  return {
+    id: uidRaw,
+    uid,
+    sku: raw.sku ?? targetSku,
+    displayName: raw.displayName ?? null,
+    rating: toNumberOrNull(raw.rating ?? raw.ratingValue),
+    title: raw.title ?? null,
+    comment: raw.comment ?? raw.body ?? raw.text ?? null,
+    language: raw.language ?? null,
+    titleTranslation: raw.titleTranslation ?? null,
+    commentTranslation: raw.commentTranslation ?? null,
+    updatedAt: raw.updatedAt ?? raw.updated_at ?? raw.date ?? null,
+    helpfulCount: toNumberOrNull(raw.helpfulCount ?? raw.helpful_count),
+    isVerifiedPurchase: Boolean(raw.isVerifiedPurchase ?? raw.verifiedPurchase),
+    isImageOnly: Boolean(raw.isImageOnly),
+    productGroupVariant,
+    images,
+    ...attributeReviewVariant({ ...raw, productGroupVariant }, targetSku, null),
+  };
+}
+
+function normalizeReviewMode(mode) {
+  const raw = String(mode ?? 'full').trim().toLowerCase() || 'full';
+  if (raw === 'full' || raw === 'auto' || raw === 'ssr') return 'full';
+  if (raw === 'images') return 'images';
+  throw new NoonToolError(
+    ERROR_CODES.INVALID_ARGS,
+    `Invalid reviews mode "${mode}". Use full or images.`,
+    'Pass --mode full|images (auto/ssr are accepted as aliases for full).',
+  );
+}
+
+async function attachAiSummary(session, siteConfig, skuValue, result) {
+  const aiResponse = await session.fetchApiJson({
+    site: siteConfig.site,
+    url: 'https://www.noon.com/_vs/mp/mp-trust-api/product-reviews/ai-summary/get',
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-locale': siteConfig.locale,
+      'x-mp-country': siteConfig.country,
+    },
+    body: JSON.stringify({ sku: skuValue }),
+  });
+  const aiPayload = aiResponse.data || {};
+  result.aiSummary = {
+    showSummary: Boolean(aiPayload.showSummary),
+    reviewsSummary: aiPayload.reviewsSummary ?? null,
+  };
+  return result;
+}
+
+function buildEmptyFullReviewsResult({
+  siteConfig,
+  skuValue,
+  startPage,
+  reviewsUrl,
+  ratingList,
+  verifiedOnly,
+  imagesOnly,
+  sortFilter,
+  groupedFlag,
+  resolvedSlug,
+  resolvedOfferCode,
+  pdpRating,
+}) {
+  const familyRatingValue = toNumberOrNull(pdpRating?.value);
+  const familyRatingCount = toNumberOrNull(pdpRating?.count);
+  return {
+    site: siteConfig.site,
+    currency: siteConfig.currency,
+    sku: skuValue,
+    mode: 'full',
+    dataSource: 'customer_reviews_ssr',
+    reviewScope: imagesOnly ? 'full_written_reviews_with_images' : 'full_written_reviews',
+    reviewsUrl,
+    resolvedSlug,
+    resolvedOfferCode,
+    totalCount: 0,
+    page: startPage,
+    endPage: startPage,
+    pagesFetched: 1,
+    totalPages: null,
+    perPage: null,
+    pagesCapped: false,
+    rawRowCount: 0,
+    uniqueReviewCount: 0,
+    duplicateCount: 0,
+    summary: {
+      rating: familyRatingValue,
+      familyRatingCount,
+      commentCount: null,
+      familyCommentCount: null,
+      variantCommentCount: null,
+      variantCommentCountSource: null,
+      variantCommentSharePct: null,
+      internalCommentCount: null,
+      externalCommentCount: null,
+      imageOnlyCount: null,
+    },
+    breakdown: [],
+    languages: null,
+    skuInfo: null,
+    variantBreakdown: [],
+    reviews: [],
+    filters: {
+      ratings: ratingList,
+      verifiedOnly: Boolean(verifiedOnly),
+      imagesOnly: Boolean(imagesOnly),
+      sort: sortFilter,
+      grouped: groupedFlag,
+    },
+    caveats: [
+      'Noon star rating and rating count are family/variant-level (shared across variant SKUs); do not treat them as SKU-specific or sum them across variants.',
+      'No reviewLoaderData.reviewList was present in the SSR snapshot for this SKU/page.',
+    ],
+  };
+}
+
 export async function fetchReviews(
   session,
-  { site, sku, skuOrUrl, ratings, verifiedOnly = false, sort, grouped = true, withAiSummary = false, page = 1 } = {},
+  {
+    site,
+    sku,
+    skuOrUrl,
+    mode = 'full',
+    page = 1,
+    pages,
+    allPages = false,
+    ratings,
+    verifiedOnly = false,
+    imagesOnly = false,
+    sort,
+    grouped = true,
+    withAiSummary = false,
+    slug,
+    offerCode,
+  } = {},
 ) {
+  const normalizedMode = normalizeReviewMode(mode);
+  const startPage = Number(page ?? 1);
+  if (!Number.isInteger(startPage) || startPage < 1) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid review page "${page}". Must be an integer >= 1.`,
+    );
+  }
+  const pagesProvided = pages !== undefined && pages !== null && pages !== '';
+  const requestedPages = pagesProvided ? Number(pages) : 1;
+  if (
+    !Number.isInteger(requestedPages) ||
+    requestedPages < 1 ||
+    requestedPages > 20
+  ) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid review pages "${pages}". Must be an integer between 1 and 20.`,
+      'Pass --pages 1..20 (or --all-pages to fetch up to 20 pages and stop early at the last page).',
+    );
+  }
+  const maxPages = allPages && (!pagesProvided || requestedPages <= 1) ? 20 : requestedPages;
   const input = sku ?? skuOrUrl;
   const normalized = normalizeSkuInput(input);
   const siteConfig = resolveSite(site || normalized.inferredSite || undefined);
   const skuValue = normalized.sku;
   const ratingList = parseRatingsInput(ratings);
-  const SORT_ALIASES = {
-    time: 'time',
-    recent: 'time',
-    newest: 'time',
-    high: 'high',
-    low: 'low',
-    helpful: 'helpful',
-  };
   const sortInput = String(sort ?? '').trim().toLowerCase();
-  const sortFilter = SORT_ALIASES[sortInput || 'time'];
+  const sortFilter = REVIEW_SORT_ALIASES[sortInput || 'time'];
   if (!sortFilter) {
     throw new NoonToolError(
       ERROR_CODES.INVALID_ARGS,
@@ -2631,79 +3030,668 @@ export async function fetchReviews(
     );
   }
   const groupedFlag = grouped !== false;
-  const body = {
-    sku: skuValue,
-    ratings: ratingList,
-    verifiedPurchase: Boolean(verifiedOnly),
-    sortFilter,
-    grouped: groupedFlag,
-  };
-  if (page && Number(page) > 1) body.page = Number(page);
-  const response = await session.fetchApiJson({
-    site: siteConfig.site,
-    url: 'https://www.noon.com/_vs/mp/mp-trust-api/product-reviews/sku/images-list',
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-locale': siteConfig.locale,
-      'x-mp-country': siteConfig.country,
-    },
-    body: JSON.stringify(body),
-  });
-  const payload = response.data || {};
-  const rawReviews = Array.isArray(payload.images)
-    ? payload.images
-    : Array.isArray(payload.reviews)
-      ? payload.reviews
-      : Array.isArray(payload.data?.images)
-        ? payload.data.images
+
+  if (normalizedMode === 'images') {
+    const uniqueByKey = new Map();
+    let rawPhotoRowCount = 0;
+    let duplicatePhotoRowCount = 0;
+    let pagesFetched = 0;
+    let endPage = startPage - 1;
+    let lastHasMore = false;
+    let rawTotalPhotoRows = null;
+    const bodyBase = {
+      sku: skuValue,
+      ratings: ratingList,
+      verifiedPurchase: Boolean(verifiedOnly),
+      sortFilter,
+      grouped: groupedFlag,
+    };
+    for (let p = startPage; p < startPage + maxPages; p += 1) {
+      const body = { ...bodyBase, ...(p > 1 ? { page: p } : {}) };
+      const response = await session.fetchApiJson({
+        site: siteConfig.site,
+        url: 'https://www.noon.com/_vs/mp/mp-trust-api/product-reviews/sku/images-list',
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-locale': siteConfig.locale,
+          'x-mp-country': siteConfig.country,
+        },
+        body: JSON.stringify(body),
+      });
+      const payload = response.data || {};
+      pagesFetched += 1;
+      endPage = p;
+      const rawImages = Array.isArray(payload.images)
+        ? payload.images
+        : Array.isArray(payload.reviews)
+          ? payload.reviews
+          : Array.isArray(payload.data?.images)
+            ? payload.data.images
+            : [];
+      if (payload.totalCount !== undefined) {
+        const parsedTotal = toNumberOrNull(payload.totalCount);
+        if (parsedTotal !== null) rawTotalPhotoRows = parsedTotal;
+      }
+      lastHasMore = payload.hasMore === true;
+      rawPhotoRowCount += rawImages.length;
+      for (const rawRow of rawImages) {
+        const normalizedRow = normalizeImagesReview(rawRow, skuValue);
+        const key =
+          normalizedRow.uid !== null && normalizedRow.uid !== undefined && String(normalizedRow.uid) !== ''
+            ? `uid:${normalizedRow.uid}`
+            : `row:${normalizedRow.sku ?? ''}|${normalizedRow.updatedAt ?? ''}|${normalizedRow.rating ?? ''}|${normalizedRow.title ?? ''}|${normalizedRow.comment ?? ''}`;
+        const existing = uniqueByKey.get(key);
+        if (existing) {
+          duplicatePhotoRowCount += 1;
+          for (const url of normalizedRow.images) {
+            if (!existing.images.includes(url)) existing.images.push(url);
+          }
+          continue;
+        }
+        uniqueByKey.set(key, normalizedRow);
+      }
+      if (rawImages.length === 0) break;
+      if (payload.hasMore === false) break;
+    }
+    const uniqueReviews = Array.from(uniqueByKey.values());
+    const result = {
+      site: siteConfig.site,
+      currency: siteConfig.currency,
+      sku: skuValue,
+      mode: 'images',
+      dataSource: 'trust_api_images_list',
+      reviewScope: 'images_only',
+      totalCount: uniqueReviews.length,
+      page: startPage,
+      endPage: endPage >= startPage ? endPage : startPage,
+      pagesFetched,
+      pagesCapped: Boolean(lastHasMore),
+      hasMore: Boolean(lastHasMore),
+      rawPhotoRowCount,
+      uniqueReviewCount: uniqueReviews.length,
+      duplicatePhotoRowCount,
+      rawTotalPhotoRows,
+      variantBreakdown: summarizeVariantBreakdown(uniqueReviews),
+      reviews: uniqueReviews,
+      filters: {
+        ratings: ratingList,
+        verifiedOnly: Boolean(verifiedOnly),
+        imagesOnly: true,
+        sort: sortFilter,
+        grouped: groupedFlag,
+      },
+      caveats: [
+        'trust-api product-reviews/sku/images-list only returns photo-bearing reviews; written reviews without photos are not included.',
+        'The images-list endpoint returns one row per photo; photo rows are deduplicated by uid and images are merged into a unique images[] array per review.',
+      ],
+    };
+    if (withAiSummary) {
+      await attachAiSummary(session, siteConfig, skuValue, result);
+    }
+    return result;
+  }
+
+  // mode === 'full'
+  let resolvedSlug = slug ? String(slug).trim() : null;
+  let resolvedOfferCode = offerCode ? String(offerCode).trim() : null;
+  let pdpRating = null;
+  const rawInput = typeof input === 'string' ? input.trim() : '';
+  if (!resolvedSlug || !resolvedOfferCode) {
+    let candidateUrl = null;
+    if (/^https?:\/\//i.test(rawInput)) {
+      candidateUrl = rawInput;
+    } else if (normalized.pdpUrl) {
+      candidateUrl = normalized.pdpUrl;
+    }
+    if (candidateUrl) {
+      try {
+        const parsedUrl = new URL(candidateUrl);
+        const segments = parsedUrl.pathname.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+        const skuIdx = segments.findIndex(
+          (segment) => String(segment).toUpperCase() === String(skuValue).toUpperCase(),
+        );
+        if (skuIdx > 0) {
+          const slugCandidate = segments[skuIdx - 1];
+          if (slugCandidate && slugCandidate !== '-') {
+            resolvedSlug = resolvedSlug || slugCandidate;
+          }
+        }
+        if (!resolvedOfferCode) {
+          const offerParam = parsedUrl.searchParams.get('o');
+          if (offerParam) resolvedOfferCode = offerParam;
+        }
+      } catch {
+        // ignore malformed URL and fall back to PDP API
+      }
+    }
+  }
+  if (!resolvedSlug) {
+    let pdpData = null;
+    try {
+      const pdpResponse = await session.fetchApiJson({
+        site: siteConfig.site,
+        url: `https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/-/${encodeURIComponent(skuValue)}/p/`,
+        method: 'GET',
+        headers: { 'x-locale': siteConfig.locale, 'x-mp-country': siteConfig.country },
+      });
+      pdpData = pdpResponse?.data ?? {};
+    } catch (err) {
+      if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
+        throw err;
+      }
+      pdpData = null;
+    }
+    const data = isPlainObject(pdpData) ? pdpData : {};
+    const product = isPlainObject(data.product) ? data.product : data;
+    const canonicalRaw =
+      data.canonical_url ?? product.canonical_url ?? product.canonicalUrl ?? null;
+    if (typeof canonicalRaw === 'string' && canonicalRaw.trim()) {
+      const canonicalMatch = canonicalRaw.match(/\/([^/]+)\/[A-Z0-9]+\/p\/?/i);
+      if (canonicalMatch && canonicalMatch[1] && canonicalMatch[1] !== '-') {
+        try {
+          resolvedSlug = decodeURIComponent(canonicalMatch[1]);
+        } catch {
+          resolvedSlug = canonicalMatch[1];
+        }
+      }
+    }
+    if (!resolvedSlug) {
+      resolvedSlug = slugifyProductTitle(product?.product_title || 'product');
+    }
+    if (!resolvedOfferCode) {
+      resolvedOfferCode =
+        product?.offer_code ??
+        product?.variants?.[0]?.offers?.[0]?.offer_code ??
+        null;
+    }
+    pdpRating = product?.product_rating ?? pdpRating;
+  }
+
+  const uniqueReviews = [];
+  const seenReviewKeys = new Set();
+  let rawRowCount = 0;
+  let duplicateCount = 0;
+  let pagesFetched = 0;
+  let endPage = startPage - 1;
+  let totalPages = null;
+  let perPage = null;
+  let summaryRaw = null;
+  let breakdownRaw = null;
+  let languages = null;
+  let skuInfo = null;
+  let targetVariantLabel = null;
+  let reviewsUrl = null;
+  let firstPageEmpty = false;
+
+  for (let p = startPage; p < startPage + maxPages; p += 1) {
+    const params = [];
+    if (resolvedOfferCode) params.push(`o=${encodeURIComponent(resolvedOfferCode)}`);
+    params.push(`review_grouped=${groupedFlag ? '1' : '0'}`);
+    params.push(`page=${p}`);
+    params.push(`review_sort=${encodeURIComponent(sortFilter)}`);
+    if (verifiedOnly) params.push('review_verified=1');
+    if (imagesOnly) params.push('review_images=1');
+    if (ratingList.length > 0 && ratingList.length < 5) {
+      params.push(`review_ratings=${ratingList.join(',')}`);
+    }
+    const url = `https://www.noon.com/${siteConfig.urlPrefix}/customer-reviews/${encodeURIComponent(resolvedSlug)}/${encodeURIComponent(skuValue)}/?${params.join('&')}`;
+    if (!reviewsUrl) reviewsUrl = url;
+    const snapshot = await session.loadPageSnapshot({
+      site: siteConfig.site,
+      url,
+      waitMs: 1200,
+    });
+    const loaderData = snapshot?.reviewLoaderData;
+    let reviewList = loaderData?.reviewList ?? null;
+    if (!reviewList) {
+      if (p === startPage && loaderData?.productReviews) {
+        reviewList = buildProductReviewsFallback(loaderData.productReviews);
+      } else if (p === startPage) {
+        firstPageEmpty = true;
+        break;
+      } else {
+        break;
+      }
+    }
+    pagesFetched += 1;
+    endPage = p;
+    if (reviewList.skuInfo && !skuInfo) {
+      skuInfo = reviewList.skuInfo;
+      targetVariantLabel = variantLabelFromTags(skuInfo?.productGroupVariant);
+    }
+    if (reviewList.summary && !summaryRaw) summaryRaw = reviewList.summary;
+    if (reviewList.breakdown !== undefined && reviewList.breakdown !== null && !breakdownRaw) {
+      breakdownRaw = reviewList.breakdown;
+    }
+    if (!languages && reviewList.languages !== undefined && reviewList.languages !== null) {
+      languages = reviewList.languages;
+    }
+    const pagination = isPlainObject(reviewList.pagination)
+      ? reviewList.pagination
+      : isPlainObject(reviewList.pageInfo)
+        ? reviewList.pageInfo
+        : {};
+    const totalPagesCandidate = toNumberOrNull(
+      pagination.totalPages ??
+        pagination.nbPages ??
+        reviewList.totalPages ??
+        reviewList.total_pages,
+    );
+    if (totalPagesCandidate !== null) totalPages = totalPagesCandidate;
+    const perPageCandidate = toNumberOrNull(
+      pagination.perPage ??
+        pagination.pageSize ??
+        reviewList.perPage ??
+        reviewList.pageSize,
+    );
+    if (perPageCandidate !== null) perPage = perPageCandidate;
+    const rawList = Array.isArray(reviewList.list)
+      ? reviewList.list
+      : Array.isArray(reviewList.reviews)
+        ? reviewList.reviews
         : [];
-  const reviews = rawReviews.map((review) => ({
-    id: review.id ?? review.reviewId ?? null,
-    sku: review.sku ?? skuValue,
-    rating: toNumberOrNull(review.rating ?? review.ratingValue),
-    title: review.title ?? null,
-    comment: review.comment ?? review.body ?? review.text ?? null,
-    language: review.language ?? null,
-    titleTranslation: review.titleTranslation ?? null,
-    commentTranslation: review.commentTranslation ?? null,
-    updatedAt: review.updatedAt ?? review.updated_at ?? review.date ?? null,
-    helpfulCount: toNumberOrNull(review.helpfulCount ?? review.helpful_count),
-    isVerifiedPurchase: Boolean(review.isVerifiedPurchase ?? review.verifiedPurchase),
-    productGroupVariant: review.productGroupVariant ?? review.variants ?? [],
-    images: review.images ?? review.photos ?? [],
-  }));
+    rawRowCount += rawList.length;
+    for (const rawReview of rawList) {
+      const normalizedReview = normalizeFullReview(rawReview, skuValue, targetVariantLabel);
+      const uid = normalizedReview.uid;
+      const key =
+        uid !== undefined && uid !== null && String(uid) !== ''
+          ? `uid:${uid}`
+          : `row:${normalizedReview.sku ?? ''}|${normalizedReview.updatedAt ?? ''}|${normalizedReview.rating ?? ''}|${normalizedReview.title ?? ''}|${normalizedReview.comment ?? ''}`;
+      if (seenReviewKeys.has(key)) {
+        duplicateCount += 1;
+        continue;
+      }
+      seenReviewKeys.add(key);
+      uniqueReviews.push(normalizedReview);
+    }
+    if (rawList.length === 0) break;
+    if (totalPages !== null && p >= totalPages) break;
+  }
+
+  if (firstPageEmpty) {
+    const emptyResult = buildEmptyFullReviewsResult({
+      siteConfig,
+      skuValue,
+      startPage,
+      reviewsUrl,
+      ratingList,
+      verifiedOnly,
+      imagesOnly,
+      sortFilter,
+      groupedFlag,
+      resolvedSlug,
+      resolvedOfferCode,
+      pdpRating,
+    });
+    if (withAiSummary) {
+      await attachAiSummary(session, siteConfig, skuValue, emptyResult);
+    }
+    return emptyResult;
+  }
+
+  const summary = isPlainObject(summaryRaw) ? summaryRaw : {};
+  const breakdown = normalizeReviewBreakdown(breakdownRaw);
+  const familyRatingValue = toNumberOrNull(summary.rating ?? pdpRating?.value);
+  const familyRatingCount = toNumberOrNull(summary.count ?? pdpRating?.count);
+  const commentCount = toNumberOrNull(summary.commentCount);
+  const familyCommentCount = toNumberOrNull(
+    summary.totalCommentCount ?? (groupedFlag ? summary.commentCount : null),
+  );
+  const hasBreakdownCommentCounts = breakdown.some(
+    (b) => b.commentCount !== null && b.commentCount !== undefined,
+  );
+  const breakdownCommentSum = hasBreakdownCommentCounts
+    ? breakdown.reduce((acc, b) => acc + (Number(b.commentCount) || 0), 0)
+    : null;
+  const variantCommentCount = !groupedFlag ? commentCount : breakdownCommentSum;
+  const variantCommentCountSource = !groupedFlag
+    ? 'grouped_false_summary'
+    : breakdownCommentSum !== null
+      ? 'breakdown_comment_sum'
+      : null;
+  const variantCommentSharePct =
+    variantCommentCount !== null && familyCommentCount && familyCommentCount > 0
+      ? Math.round((variantCommentCount / familyCommentCount) * 1000) / 10
+      : null;
+  const internalCommentCount = toNumberOrNull(
+    summary.internalCommentCount ?? summary.internal_comment_count ?? summary.internalCount,
+  );
+  const externalCommentCount = toNumberOrNull(
+    summary.externalCommentCount ?? summary.external_comment_count ?? summary.externalCount,
+  );
+  const imageOnlyCount = toNumberOrNull(
+    summary.imageOnlyCount ?? summary.image_only_count ?? summary.imageCount,
+  );
+  const effectiveEndPage = endPage >= startPage ? endPage : startPage;
+  const pagesCapped = Boolean(totalPages !== null && effectiveEndPage < totalPages);
+  const caveats = [
+    'Noon star rating and rating count are family/variant-level (shared across variant SKUs); do not treat them as SKU-specific or sum them across variants.',
+  ];
+  if (groupedFlag) {
+    caveats.push(
+      'grouped=true returns family-level reviews; variant_comment_count is derived from breakdown comment counts (or null when unavailable).',
+    );
+  } else {
+    caveats.push(
+      'grouped=false returns summary counts scoped to the requested variant; variant_comment_count comes from summary.commentCount.',
+    );
+  }
+  if (imagesOnly) {
+    caveats.push(
+      'imagesOnly filters the review list to reviews with images; the summary block may still reflect all written reviews.',
+    );
+  }
   const result = {
     site: siteConfig.site,
     currency: siteConfig.currency,
     sku: skuValue,
-    totalCount: toNumberOrNull(payload.totalCount ?? payload.nbHits ?? payload.count ?? payload.total),
-    page: Number(page) || 1,
-    reviews,
+    mode: 'full',
+    dataSource: 'customer_reviews_ssr',
+    reviewScope: imagesOnly ? 'full_written_reviews_with_images' : 'full_written_reviews',
+    reviewsUrl,
+    resolvedSlug,
+    resolvedOfferCode,
+    totalCount: commentCount ?? uniqueReviews.length,
+    page: startPage,
+    endPage: effectiveEndPage,
+    pagesFetched,
+    totalPages,
+    perPage,
+    pagesCapped,
+    rawRowCount,
+    uniqueReviewCount: uniqueReviews.length,
+    duplicateCount,
+    summary: {
+      rating: familyRatingValue,
+      familyRatingCount,
+      commentCount,
+      familyCommentCount,
+      variantCommentCount,
+      variantCommentCountSource,
+      variantCommentSharePct,
+      internalCommentCount,
+      externalCommentCount,
+      imageOnlyCount,
+    },
+    breakdown,
+    languages: languages ?? summary.languages ?? null,
+    skuInfo,
+    variantBreakdown: summarizeVariantBreakdown(uniqueReviews),
+    reviews: uniqueReviews,
     filters: {
       ratings: ratingList,
       verifiedOnly: Boolean(verifiedOnly),
+      imagesOnly: Boolean(imagesOnly),
       sort: sortFilter,
       grouped: groupedFlag,
     },
+    caveats,
   };
   if (withAiSummary) {
-    const aiResponse = await session.fetchApiJson({
-      site: siteConfig.site,
-      url: 'https://www.noon.com/_vs/mp/mp-trust-api/product-reviews/ai-summary/get',
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-locale': siteConfig.locale,
-        'x-mp-country': siteConfig.country,
-      },
-      body: JSON.stringify({ sku: skuValue }),
-    });
-    const aiPayload = aiResponse.data || {};
-    result.aiSummary = {
-      showSummary: Boolean(aiPayload.showSummary),
-      reviewsSummary: aiPayload.reviewsSummary ?? null,
-    };
+    await attachAiSummary(session, siteConfig, skuValue, result);
   }
   return result;
+}
+
+function flattenReviewsBatchSku(sku, siteConfig, mode, groupedFlag, result) {
+  const summary = isPlainObject(result?.summary) ? result.summary : {};
+  const breakdown = Array.isArray(result?.breakdown) ? result.breakdown : [];
+  const starComment = (star) => {
+    const entry = breakdown.find((item) => Number(item?.rating) === star);
+    return entry ? (entry.commentCount ?? null) : null;
+  };
+  const variantLabel =
+    variantLabelFromTags(result?.skuInfo?.productGroupVariant) ?? null;
+  const summaryRow = {
+    sku: result?.sku || sku,
+    site: result?.site || siteConfig.site,
+    mode: result?.mode || mode,
+    grouped: result?.filters?.grouped ?? groupedFlag,
+    variant_label: variantLabel,
+    family_rating_value: summary.rating ?? null,
+    family_rating_count: summary.familyRatingCount ?? null,
+    family_comment_count: summary.familyCommentCount ?? null,
+    variant_comment_count: summary.variantCommentCount ?? null,
+    variant_comment_count_source: summary.variantCommentCountSource ?? null,
+    variant_comment_share_pct: summary.variantCommentSharePct ?? null,
+    internal_comment_count: summary.internalCommentCount ?? null,
+    external_comment_count: summary.externalCommentCount ?? null,
+    image_only_count: summary.imageOnlyCount ?? null,
+    star_5_comments: starComment(5),
+    star_4_comments: starComment(4),
+    star_3_comments: starComment(3),
+    star_2_comments: starComment(2),
+    star_1_comments: starComment(1),
+    fetched_unique_reviews: result?.uniqueReviewCount ?? (result?.reviews?.length ?? 0),
+    raw_row_count: result?.rawRowCount ?? result?.rawPhotoRowCount ?? null,
+    duplicate_count: result?.duplicateCount ?? result?.duplicatePhotoRowCount ?? null,
+    pages_fetched: result?.pagesFetched ?? null,
+    total_pages: result?.totalPages ?? null,
+    pages_capped: result?.pagesCapped ?? null,
+    data_source: result?.dataSource ?? null,
+    reviews_url: result?.reviewsUrl ?? null,
+  };
+  const reviews = Array.isArray(result?.reviews) ? result.reviews : [];
+  const reviewRows = reviews.map((review) => ({
+    queried_sku: sku,
+    review_sku: review?.sku ?? null,
+    uid: review?.uid ?? review?.id ?? null,
+    rating: review?.rating ?? null,
+    updated_at: review?.updatedAt ?? null,
+    display_name: review?.displayName ?? null,
+    title: review?.title ?? null,
+    comment: review?.comment ?? null,
+    language: review?.language ?? null,
+    title_translation: review?.titleTranslation ?? null,
+    comment_translation: review?.commentTranslation ?? null,
+    helpful_count: review?.helpfulCount ?? null,
+    is_verified_purchase: Boolean(review?.isVerifiedPurchase),
+    is_image_only: Boolean(review?.isImageOnly),
+    variant_label: review?.variant_label ?? null,
+    attribution_source: review?.attribution_source ?? null,
+    matched_target_sku: Boolean(review?.matched_target_sku),
+    image_count: Array.isArray(review?.images) ? review.images.length : 0,
+  }));
+  return { summaryRow, reviewRows };
+}
+
+export async function fetchReviewsBatch(
+  session,
+  {
+    site,
+    skus,
+    inputPath,
+    mode = 'full',
+    grouped = false,
+    page = 1,
+    pages,
+    allPages = false,
+    ratings,
+    verifiedOnly = false,
+    imagesOnly = false,
+    sort,
+    withAiSummary = false,
+    checkpointPath,
+    resume = true,
+  } = {},
+) {
+  const normalizedMode = normalizeReviewMode(mode);
+  const siteConfig = resolveSite(site);
+  const requested = [];
+  const seenRequested = new Set();
+  const addRequested = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const raw of list) {
+      const key = String(raw || '').trim();
+      if (!key || seenRequested.has(key)) continue;
+      seenRequested.add(key);
+      requested.push(key);
+    }
+  };
+  if (inputPath !== undefined && inputPath !== null && inputPath !== '') {
+    addRequested(parseBatchSkuInputs(inputPath));
+  }
+  if (skus !== undefined && skus !== null && skus !== '') {
+    addRequested(parseBatchSkuInputs(skus));
+  }
+  if (!requested.length) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      'No SKUs provided for batch reviews fetch. Pass skus or inputPath.',
+    );
+  }
+  const groupedFlag = grouped === true;
+  const completedBySku = new Map();
+  if (checkpointPath && resume !== false) {
+    try {
+      if (fsSync.existsSync(checkpointPath)) {
+        const text = await fsPromises.readFile(checkpointPath, 'utf8');
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const entry = JSON.parse(trimmed);
+            if (entry && entry.ok === true && entry.summaryRow) {
+              if (entry.sku) completedBySku.set(String(entry.sku), entry);
+              if (entry.summaryRow.sku) completedBySku.set(String(entry.summaryRow.sku), entry);
+            }
+          } catch {
+            // ignore malformed checkpoint line
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable checkpoint; start fresh
+    }
+  }
+  const summaryRows = [];
+  const reviewRows = [];
+  const errors = [];
+  let resumedCount = 0;
+  let fetchedCount = 0;
+  let succeededCount = 0;
+  let failedCount = 0;
+  let checkpointReady = false;
+  const appendCheckpoint = async (entry) => {
+    if (!checkpointPath) return;
+    if (!checkpointReady) {
+      await fsPromises.mkdir(path.dirname(path.resolve(checkpointPath)), { recursive: true });
+      checkpointReady = true;
+    }
+    await fsPromises.appendFile(checkpointPath, `${JSON.stringify(entry)}\n`, 'utf8');
+  };
+  for (let index = 0; index < requested.length; index += 1) {
+    const sku = requested[index];
+    const previous = completedBySku.get(sku);
+    if (previous) {
+      resumedCount += 1;
+      if (previous.summaryRow) summaryRows.push(previous.summaryRow);
+      if (Array.isArray(previous.reviewRows)) reviewRows.push(...previous.reviewRows);
+      continue;
+    }
+    fetchedCount += 1;
+    try {
+      const result = await fetchReviews(session, {
+        site: siteConfig.site,
+        skuOrUrl: sku,
+        mode: normalizedMode,
+        grouped: groupedFlag,
+        page,
+        pages,
+        allPages,
+        ratings,
+        verifiedOnly,
+        imagesOnly,
+        sort,
+        withAiSummary,
+      });
+      const flattened = flattenReviewsBatchSku(
+        sku,
+        siteConfig,
+        normalizedMode,
+        groupedFlag,
+        result,
+      );
+      summaryRows.push(flattened.summaryRow);
+      reviewRows.push(...flattened.reviewRows);
+      succeededCount += 1;
+      await appendCheckpoint({
+        sku,
+        ok: true,
+        summaryRow: flattened.summaryRow,
+        reviewRows: flattened.reviewRows,
+        error: null,
+      });
+    } catch (err) {
+      if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
+        const remainingSkus = requested.slice(index);
+        const partialResult = {
+          stoppedByWaf: true,
+          site: siteConfig.site,
+          currency: siteConfig.currency,
+          mode: normalizedMode,
+          grouped: groupedFlag,
+          completedCount: succeededCount,
+          resumedCount,
+          remainingSkus,
+          summaryRows,
+          reviewRows,
+          summaryRowCount: summaryRows.length,
+          reviewRowCount: reviewRows.length,
+          errors,
+          checkpointPath: checkpointPath || null,
+          totalRequested: requested.length,
+          fetchedCount,
+          succeededCount,
+          failedCount,
+        };
+        const details = {
+          ...(err.details && typeof err.details === 'object' ? err.details : {}),
+          stoppedByWaf: true,
+          completedCount: succeededCount,
+          resumedCount,
+          remainingSkus,
+          summaryRows,
+          reviewRows,
+          errors,
+          checkpointPath: checkpointPath || null,
+          partialResult,
+        };
+        throw new NoonToolError(err.code, err.message, err.remediation, details);
+      }
+      failedCount += 1;
+      const errorMessage = err?.message || String(err);
+      errors.push({ sku, ok: false, error: errorMessage });
+      try {
+        await appendCheckpoint({
+          sku,
+          ok: false,
+          summaryRow: null,
+          reviewRows: [],
+          error: errorMessage,
+        });
+      } catch {
+        // best-effort checkpointing of failures
+      }
+    }
+  }
+  return {
+    site: siteConfig.site,
+    currency: siteConfig.currency,
+    mode: normalizedMode,
+    grouped: groupedFlag,
+    totalRequested: requested.length,
+    resumedCount,
+    fetchedCount,
+    succeededCount,
+    failedCount,
+    checkpointPath: checkpointPath || null,
+    summaryRows,
+    reviewRows,
+    summaryRowCount: summaryRows.length,
+    reviewRowCount: reviewRows.length,
+    errors,
+  };
 }

@@ -45,6 +45,9 @@ import {
   fetchSearch,
   fetchSuggestions,
   fetchReviews,
+  fetchReviewsBatch,
+  attributeReviewVariant,
+  summarizeVariantBreakdown,
   fetchPdp,
   normalizePdpApiResponse,
   parseBatchSkuInputs,
@@ -73,6 +76,12 @@ import {
   extractImageTargets,
   downloadProductImages,
 } from '../src/core/image-downloader.mjs';
+import {
+  BOC_CURRENCY_MAP,
+  parseFxPair,
+  parseBocWhpjHtml,
+  fetchFxRate,
+} from '../src/core/fx.mjs';
 
 const TMP_ROOT = path.join(process.cwd(), 'tests', '.tmp-toolkit');
 const REPO_ROOT = process.cwd();
@@ -814,6 +823,7 @@ test('noon-api: category/search/suggest/reviews/pdp fetchers call expected endpo
   const reviews = await fetchReviews(mockSession, {
     site: 'uae-en',
     sku: 'N70139107V',
+    mode: 'images',
     ratings: '1,2,3',
     verifiedOnly: true,
     withAiSummary: true,
@@ -1191,7 +1201,7 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.4.0');
+  assert.equal(versionEnvelope.data.version, '1.5.0');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1290,6 +1300,12 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
       method: 'tools/call',
       params: { name: 'noon_snapshot_list', arguments: { dbPath, site: 'uae-en' } },
     },
+    {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'noon_fx', arguments: { pair: 'AED/AED' } },
+    },
   ];
   const stdinText = `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`;
   const result = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs')], {
@@ -1317,7 +1333,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
-  assert.equal(init.result.serverInfo.version, '1.4.0');
+  assert.equal(init.result.serverInfo.version, '1.5.0');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1334,6 +1350,8 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
     'noon_pdp_batch',
     'noon_download_images',
     'noon_reviews',
+    'noon_reviews_batch',
+    'noon_fx',
     'noon_market_summary',
     'noon_new_winners',
     'noon_snapshot_save',
@@ -1343,7 +1361,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   ]) {
     assert.ok(toolNames.includes(required), `MCP tool missing: ${required}`);
   }
-  assert.ok(toolNames.length >= 17);
+  assert.equal(toolNames.length, 19);
 
   const toolByName = new Map(list.result.tools.map((t) => [t.name, t]));
   const propsOf = (name) => toolByName.get(name)?.inputSchema?.properties || {};
@@ -1391,6 +1409,21 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.ok(propsOf('noon_snapshot_diff').keyword, 'noon_snapshot_diff must expose keyword');
   assert.ok(propsOf('noon_snapshot_diff').sourceType, 'noon_snapshot_diff must expose sourceType');
   assert.ok(propsOf('noon_suggest').fallback, 'noon_suggest must expose fallback');
+  assert.ok(propsOf('noon_reviews').mode, 'noon_reviews must expose mode');
+  assert.ok(propsOf('noon_reviews').page, 'noon_reviews must expose page');
+  assert.ok(propsOf('noon_reviews').pages, 'noon_reviews must expose pages');
+  assert.ok(propsOf('noon_reviews').allPages, 'noon_reviews must expose allPages');
+  assert.ok(propsOf('noon_reviews').imagesOnly, 'noon_reviews must expose imagesOnly');
+  assert.ok(propsOf('noon_reviews_batch').skus, 'noon_reviews_batch must expose skus');
+  assert.ok(propsOf('noon_reviews_batch').inputPath, 'noon_reviews_batch must expose inputPath');
+  assert.ok(propsOf('noon_reviews_batch').checkpointPath, 'noon_reviews_batch must expose checkpointPath');
+  assert.ok(propsOf('noon_reviews_batch').outPath, 'noon_reviews_batch must expose outPath');
+  assert.ok(propsOf('noon_reviews_batch').grouped, 'noon_reviews_batch must expose grouped');
+  assert.ok(propsOf('noon_fx').pair, 'noon_fx must expose pair');
+  assert.ok(propsOf('noon_fx').base, 'noon_fx must expose base');
+  assert.ok(propsOf('noon_fx').quote, 'noon_fx must expose quote');
+  assert.ok(propsOf('noon_fx').source, 'noon_fx must expose source');
+  assert.ok(propsOf('noon_fx').quoteType, 'noon_fx must expose quoteType');
 
   const call = byId.get(3);
   assert.ok(call && call.result, 'tools/call response missing');
@@ -1401,6 +1434,13 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.equal(envelope.data.snapshots[0].runId, 1);
   assert.equal(envelope.data.snapshots[0].targetKey, 'data-storage');
   assert.equal(envelope.meta.command, 'snapshot list');
+
+  const fxCall = byId.get(4);
+  assert.ok(fxCall && fxCall.result, 'noon_fx call response missing');
+  const fxEnvelope = JSON.parse(fxCall.result.content[0].text);
+  assert.equal(fxEnvelope.ok, true, `noon_fx failed: ${JSON.stringify(fxEnvelope)}`);
+  assert.equal(fxEnvelope.data.source, 'identity');
+  assert.equal(fxEnvelope.data.rate, 1);
 });
 
 test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp config, matching skill copies', async () => {
@@ -1415,7 +1455,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.4.0');
+  assert.equal(plugin.version, '1.5.0');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -5448,4 +5488,1144 @@ test('v1.4 F-08: docs and skill sync mention v1.4 capabilities, noon images, sta
     assert.ok(skill.includes(required), `SKILL.md missing "${required}"`);
   }
   assert.ok(!documents.some((doc) => doc.includes('127.0.0.1:17897')));
+});
+
+// ---------------------------------------------------------------------------
+// v1.5.0 feature tests
+// ---------------------------------------------------------------------------
+
+test('v1.5 pure helpers: attributeReviewVariant and summarizeVariantBreakdown', () => {
+  const single = attributeReviewVariant(
+    {
+      sku: 'N1',
+      productGroupVariant: [{ code: 'capacity', title: 'Storage Capacity', value: '1 TB' }],
+    },
+    'N1',
+    null,
+  );
+  assert.equal(single.variant_label, '1 TB');
+  assert.equal(single.attribution_source, 'variant_tag');
+  assert.equal(single.matched_target_sku, true);
+  assert.deepEqual(single.variant_attributes, { capacity: '1 TB' });
+
+  const multi = attributeReviewVariant(
+    {
+      sku: 'N2',
+      productGroupVariant: [
+        { code: 'capacity', title: 'Capacity', value: '2 TB' },
+        { code: 'iface', title: 'Interface', value: 'NVMe' },
+      ],
+    },
+    'N2',
+    null,
+  );
+  assert.equal(multi.variant_label, 'Capacity: 2 TB; Interface: NVMe');
+  assert.equal(multi.attribution_source, 'variant_tag');
+  assert.deepEqual(multi.variant_attributes, { capacity: '2 TB', iface: 'NVMe' });
+
+  const skuMatch = attributeReviewVariant({ sku: 'N1' }, 'N1', '1 TB');
+  assert.equal(skuMatch.variant_label, '1 TB');
+  assert.equal(skuMatch.attribution_source, 'sku_match');
+  assert.equal(skuMatch.matched_target_sku, true);
+  assert.deepEqual(skuMatch.variant_attributes, {});
+
+  const sibling = attributeReviewVariant({ sku: 'N9' }, 'N1', '1 TB');
+  assert.equal(sibling.variant_label, null);
+  assert.equal(sibling.attribution_source, 'sibling_sku_unlabeled');
+  assert.equal(sibling.matched_target_sku, false);
+
+  const unknown = attributeReviewVariant({}, 'N1', '1 TB');
+  assert.equal(unknown.attribution_source, 'unknown');
+  assert.equal(unknown.matched_target_sku, false);
+
+  const breakdown = summarizeVariantBreakdown([
+    { uid: 'a', sku: 'N1', rating: 5, variant_label: '1 TB', matched_target_sku: true, attribution_source: 'variant_tag' },
+    { uid: 'b', sku: 'N1', rating: 4, variant_label: '1 TB', matched_target_sku: true, attribution_source: 'sku_match' },
+    { uid: 'c', sku: 'N9', rating: 3, variant_label: null, matched_target_sku: false, attribution_source: 'sibling_sku_unlabeled' },
+    { uid: 'd', sku: 'N9', rating: 3, variant_label: null, matched_target_sku: false, attribution_source: 'sibling_sku_unlabeled' },
+    { uid: 'e', sku: null, rating: 2, variant_label: null, matched_target_sku: false, attribution_source: 'unknown' },
+  ]);
+  assert.equal(breakdown.length, 3);
+  assert.equal(breakdown[0].key, '1 TB');
+  assert.equal(breakdown[0].variantLabel, '1 TB');
+  assert.equal(breakdown[0].reviewCount, 2);
+  assert.equal(breakdown[0].matchedTargetSkuCount, 2);
+  assert.equal(breakdown[0].avgRating, 4.5);
+  assert.deepEqual(breakdown[0].attributionSources, ['sku_match', 'variant_tag']);
+  assert.equal(breakdown[1].key, 'unlabeled:N9');
+  assert.equal(breakdown[1].variantLabel, null);
+  assert.equal(breakdown[1].reviewCount, 2);
+  assert.equal(breakdown[1].avgRating, 3);
+  assert.equal(breakdown[2].key, '(unlabeled)');
+  assert.equal(breakdown[2].reviewCount, 1);
+});
+
+test('v1.5 fetchReviews full mode: multi-page dedupe, variant attribution, grouped false exact count, summary and AI summary', async () => {
+  const pdpCalls = [];
+  const pageUrls = [];
+  const snapshotForPage = (page) => {
+    if (page === 1) {
+      return {
+        reviewLoaderData: {
+          sku: 'N70139107V',
+          slug: 'kingston-nv3-ssd',
+          offerCode: 'offer-1',
+          reviewList: {
+            skuInfo: {
+              productGroupVariant: [
+                { code: 'capacity', title: 'Storage Capacity', value: '1 TB' },
+              ],
+            },
+            summary: {
+              rating: 4.5,
+              count: 120,
+              commentCount: 40,
+              totalCommentCount: 100,
+              internalCommentCount: 30,
+              externalCommentCount: 10,
+              imageOnlyCount: 4,
+            },
+            breakdown: [
+              { rating: 1, count: 20, commentCount: 5, weightedRating: 1 },
+              { rating: 5, count: 80, commentCount: 20, weightedRating: 5 },
+            ],
+            pagination: { totalPages: 2, perPage: 25 },
+            languages: { en: 2, ar: 1 },
+            list: [
+              {
+                uid: 'r1',
+                sku: 'N70139107V',
+                displayName: 'Ali',
+                rating: 5,
+                title: 'Fast',
+                comment: 'Good SSD',
+                language: 'en',
+                titleTranslation: 'Fast',
+                commentTranslation: 'Good SSD',
+                updatedAt: '2026-12-01T00:00:00Z',
+                helpfulCount: 2,
+                isVerifiedPurchase: true,
+                imageUrlsV2: ['https://f.nooncdn.com/r1.jpg'],
+                productGroupVariant: [
+                  { code: 'capacity', title: 'Storage Capacity', value: '1 TB' },
+                ],
+              },
+              {
+                uid: 'r2',
+                sku: 'N70139107V',
+                rating: 4,
+                comment: 'Nice',
+                productGroupVariant: [],
+              },
+            ],
+          },
+        },
+      };
+    }
+    if (page === 2) {
+      return {
+        reviewLoaderData: {
+          reviewList: {
+            list: [
+              { uid: 'r2', sku: 'N70139107V', rating: 4, comment: 'Nice' },
+              { uid: 'r3', sku: 'N999', rating: 3, comment: 'Other variant' },
+            ],
+          },
+        },
+      };
+    }
+    throw new Error(`unexpected page ${page}`);
+  };
+  const mockSession = {
+    async fetchApiJson({ url }) {
+      if (url.includes('/ai-summary/get')) {
+        return { data: { showSummary: true, reviewsSummary: 'Great drive.' } };
+      }
+      pdpCalls.push(url);
+      return {
+        data: {
+          product: {
+            sku: 'N70139107V',
+            product_title: 'Kingston NV3 SSD',
+            canonical_url: '/uae-en/kingston-nv3-ssd/N70139107V/p/',
+            offer_code: 'offer-1',
+            product_rating: { value: 4.6, count: 200 },
+          },
+        },
+      };
+    },
+    async loadPageSnapshot({ url }) {
+      pageUrls.push(url);
+      const page = Number(new URL(url).searchParams.get('page'));
+      return snapshotForPage(page);
+    },
+  };
+
+  const result = await fetchReviews(mockSession, {
+    site: 'uae-en',
+    sku: 'N70139107V',
+    mode: 'full',
+    pages: 2,
+    withAiSummary: true,
+  });
+  assert.equal(pdpCalls.length, 1);
+  assert.equal(
+    pdpCalls[0],
+    'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3/u/-/N70139107V/p/',
+  );
+  assert.equal(pageUrls.length, 2);
+  const firstUrl = new URL(pageUrls[0]);
+  assert.equal(firstUrl.origin + firstUrl.pathname, 'https://www.noon.com/uae-en/customer-reviews/kingston-nv3-ssd/N70139107V/');
+  assert.equal(firstUrl.searchParams.get('o'), 'offer-1');
+  assert.equal(firstUrl.searchParams.get('review_grouped'), '1');
+  assert.equal(firstUrl.searchParams.get('page'), '1');
+  assert.equal(firstUrl.searchParams.get('review_sort'), 'time');
+  assert.equal(new URL(pageUrls[1]).searchParams.get('page'), '2');
+
+  assert.equal(result.mode, 'full');
+  assert.equal(result.dataSource, 'customer_reviews_ssr');
+  assert.equal(result.reviewScope, 'full_written_reviews');
+  assert.equal(result.reviewsUrl, pageUrls[0]);
+  assert.equal(result.rawRowCount, 4);
+  assert.equal(result.uniqueReviewCount, 3);
+  assert.equal(result.duplicateCount, 1);
+  assert.equal(result.pagesFetched, 2);
+  assert.equal(result.endPage, 2);
+  assert.equal(result.totalPages, 2);
+  assert.equal(result.perPage, 25);
+  assert.equal(result.pagesCapped, false);
+  assert.equal(result.totalCount, 40);
+  assert.deepEqual(result.summary, {
+    rating: 4.5,
+    familyRatingCount: 120,
+    commentCount: 40,
+    familyCommentCount: 100,
+    variantCommentCount: 25,
+    variantCommentCountSource: 'breakdown_comment_sum',
+    variantCommentSharePct: 25,
+    internalCommentCount: 30,
+    externalCommentCount: 10,
+    imageOnlyCount: 4,
+  });
+  assert.deepEqual(result.breakdown.map((b) => b.rating), [5, 1]);
+  assert.equal(result.breakdown[0].commentCount, 20);
+  assert.deepEqual(result.languages, { en: 2, ar: 1 });
+  assert.equal(result.reviews.length, 3);
+  const r1 = result.reviews.find((r) => r.uid === 'r1');
+  assert.equal(r1.id, 'r1');
+  assert.equal(r1.variant_label, '1 TB');
+  assert.equal(r1.attribution_source, 'variant_tag');
+  assert.deepEqual(r1.variant_attributes, { capacity: '1 TB' });
+  assert.equal(r1.matched_target_sku, true);
+  assert.equal(r1.displayName, 'Ali');
+  assert.equal(r1.isVerifiedPurchase, true);
+  assert.deepEqual(r1.images, ['https://f.nooncdn.com/r1.jpg']);
+  assert.equal(r1.titleTranslation, 'Fast');
+  const r2 = result.reviews.find((r) => r.uid === 'r2');
+  assert.equal(r2.variant_label, '1 TB');
+  assert.equal(r2.attribution_source, 'sku_match');
+  const r3 = result.reviews.find((r) => r.uid === 'r3');
+  assert.equal(r3.variant_label, null);
+  assert.equal(r3.attribution_source, 'sibling_sku_unlabeled');
+  assert.equal(r3.matched_target_sku, false);
+  assert.equal(result.variantBreakdown[0].key, '1 TB');
+  assert.equal(result.variantBreakdown[0].reviewCount, 2);
+  assert.equal(result.variantBreakdown[0].matchedTargetSkuCount, 2);
+  assert.equal(result.variantBreakdown[0].avgRating, 4.5);
+  assert.equal(result.variantBreakdown[1].key, 'unlabeled:N999');
+  assert.equal(result.variantBreakdown[1].reviewCount, 1);
+  assert.ok(Array.isArray(result.caveats) && result.caveats.length >= 1);
+  assert.equal(result.aiSummary.reviewsSummary, 'Great drive.');
+
+  // grouped: false uses summary.commentCount exactly as variant_comment_count.
+  const groupedFalseUrls = [];
+  const groupedFalseSession = {
+    async fetchApiJson() {
+      throw new Error('explicit slug should avoid PDP API');
+    },
+    async loadPageSnapshot({ url }) {
+      groupedFalseUrls.push(url);
+      return {
+        reviewLoaderData: {
+          reviewList: {
+            summary: {
+              rating: 4.8,
+              count: 50,
+              commentCount: 12,
+              totalCommentCount: 100,
+              internalCommentCount: 8,
+              externalCommentCount: 4,
+              imageOnlyCount: 2,
+            },
+            breakdown: [{ rating: 5, count: 10, commentCount: 9 }],
+            list: [
+              {
+                uid: 'g1',
+                sku: 'N1',
+                rating: 5,
+                comment: 'Variant review',
+                productGroupVariant: [{ code: 'capacity', value: '500 GB' }],
+              },
+            ],
+          },
+        },
+      };
+    },
+  };
+  const groupedFalse = await fetchReviews(groupedFalseSession, {
+    site: 'uae-en',
+    sku: 'N1',
+    slug: 'my-slug',
+    offerCode: 'o9',
+    grouped: false,
+    verifiedOnly: true,
+    imagesOnly: true,
+    ratings: '4,5',
+    page: 2,
+    pages: 1,
+    sort: 'newest',
+  });
+  const gfUrl = new URL(groupedFalseUrls[0]);
+  assert.equal(gfUrl.searchParams.get('review_grouped'), '0');
+  assert.equal(gfUrl.searchParams.get('page'), '2');
+  assert.equal(gfUrl.searchParams.get('review_sort'), 'time');
+  assert.equal(gfUrl.searchParams.get('review_verified'), '1');
+  assert.equal(gfUrl.searchParams.get('review_images'), '1');
+  assert.equal(gfUrl.searchParams.get('review_ratings'), '4,5');
+  assert.equal(gfUrl.searchParams.get('o'), 'o9');
+  assert.equal(groupedFalse.summary.variantCommentCount, 12);
+  assert.equal(groupedFalse.summary.variantCommentCountSource, 'grouped_false_summary');
+  assert.equal(groupedFalse.summary.variantCommentSharePct, 12);
+  assert.equal(groupedFalse.summary.familyCommentCount, 100);
+  assert.equal(groupedFalse.reviewScope, 'full_written_reviews_with_images');
+  assert.equal(groupedFalse.filters.grouped, false);
+  assert.equal(groupedFalse.filters.imagesOnly, true);
+  assert.equal(groupedFalse.filters.ratings.join(','), '4,5');
+  assert.equal(groupedFalse.reviews[0].variant_label, '500 GB');
+
+  // productReviews fallback + truly empty SSR result.
+  let fallbackCalls = 0;
+  const fallbackResult = await fetchReviews(
+    {
+      async loadPageSnapshot() {
+        fallbackCalls += 1;
+        return {
+          reviewLoaderData: {
+            productReviews: {
+              list: [{ id: 'fb1', sku: 'N1', rating: 5, comment: 'Fallback review' }],
+            },
+          },
+        };
+      },
+    },
+    { site: 'uae-en', sku: 'N1', slug: 'fallback-slug', offerCode: 'o1' },
+  );
+  assert.equal(fallbackCalls, 1);
+  assert.equal(fallbackResult.dataSource, 'customer_reviews_ssr');
+  assert.equal(fallbackResult.uniqueReviewCount, 1);
+  assert.equal(fallbackResult.reviews[0].comment, 'Fallback review');
+  const emptyResult = await fetchReviews(
+    {
+      async loadPageSnapshot() {
+        return { reviewLoaderData: null };
+      },
+    },
+    { site: 'uae-en', sku: 'N1', slug: 'empty-slug' },
+  );
+  assert.equal(emptyResult.dataSource, 'customer_reviews_ssr');
+  assert.deepEqual(emptyResult.reviews, []);
+  assert.equal(emptyResult.totalCount, 0);
+
+  await assert.rejects(
+    () => fetchReviews({}, { site: 'uae-en', sku: 'N1', mode: 'bogus' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  await assert.rejects(
+    () => fetchReviews({}, { site: 'uae-en', sku: 'N1', page: 0 }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  await assert.rejects(
+    () => fetchReviews({}, { site: 'uae-en', sku: 'N1', pages: 21 }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  await assert.rejects(
+    () => fetchReviews({}, { site: 'uae-en', sku: 'N1', sort: 'bogus' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+});
+
+test('v1.5 fetchReviews: WAF stops immediately with 0 retries in full and images modes', async () => {
+  let pdpCalls = 0;
+  let pageCalls = 0;
+  const wafSession = {
+    async fetchApiJson() {
+      pdpCalls += 1;
+      throw new NoonToolError(
+        ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+        'blocked on PDP API',
+        'verify manually',
+        { status: 403 },
+      );
+    },
+    async loadPageSnapshot() {
+      pageCalls += 1;
+      throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked on page', null, {
+        status: 429,
+      });
+    },
+  };
+  await assert.rejects(
+    () => fetchReviews(wafSession, { site: 'uae-en', sku: 'N1' }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(pdpCalls, 1, 'WAF on PDP API must have 0 retries');
+  assert.equal(pageCalls, 0, 'WAF must not continue to SSR page');
+
+  let pageOnlyCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchReviews(
+        {
+          async fetchApiJson() {
+            throw new Error('explicit slug should not call PDP API');
+          },
+          async loadPageSnapshot() {
+            pageOnlyCalls += 1;
+            throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked', null, {
+              status: 403,
+            });
+          },
+        },
+        { site: 'uae-en', sku: 'N1', slug: 'slug', pages: 5 },
+      ),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(pageOnlyCalls, 1, 'WAF during full review pagination must have 0 retries');
+
+  let imagesCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchReviews(
+        {
+          async fetchApiJson() {
+            imagesCalls += 1;
+            throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked', null, {
+              status: 403,
+            });
+          },
+        },
+        { site: 'uae-en', sku: 'N1', mode: 'images', pages: 5 },
+      ),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(imagesCalls, 1, 'WAF on images-list must have 0 retries');
+});
+
+test('v1.5 fetchReviews images mode: photo-row dedupe by uid, merged images, hasMore multi-page and AI summary', async () => {
+  const calls = [];
+  const mockSession = {
+    async fetchApiJson({ url, method, body }) {
+      calls.push({ url, method, body: body ? JSON.parse(body) : null });
+      if (url.includes('/ai-summary/get')) {
+        return { data: { showSummary: true, reviewsSummary: 'Images summary.' } };
+      }
+      const parsedBody = JSON.parse(body);
+      const page = parsedBody.page || 1;
+      if (page === 1) {
+        return {
+          data: {
+            hasMore: true,
+            totalCount: 5,
+            images: [
+              {
+                id: 'r1',
+                uid: 'r1',
+                sku: 'N1',
+                rating: 5,
+                title: 'A',
+                comment: 'Photo A',
+                updatedAt: '2026-01-01T00:00:00Z',
+                imageUrl: 'https://f.nooncdn.com/a.jpg',
+                isImageOnly: true,
+                isVerifiedPurchase: true,
+                productGroupVariant: [{ code: 'capacity', value: '1 TB' }],
+              },
+              {
+                id: 'r1',
+                uid: 'r1',
+                sku: 'N1',
+                rating: 5,
+                title: 'A',
+                comment: 'Photo A',
+                updatedAt: '2026-01-01T00:00:00Z',
+                imageUrlsV2: ['https://f.nooncdn.com/b.jpg'],
+                isImageOnly: true,
+              },
+              {
+                id: 'r2',
+                uid: 'r2',
+                sku: 'N1',
+                rating: 4,
+                title: 'B',
+                comment: 'Photo B',
+                updatedAt: '2026-01-02T00:00:00Z',
+                images: ['https://f.nooncdn.com/c.jpg'],
+                isImageOnly: true,
+              },
+            ],
+          },
+        };
+      }
+      if (page === 2) {
+        return {
+          data: {
+            hasMore: false,
+            totalCount: 5,
+            images: [
+              {
+                id: 'r1',
+                uid: 'r1',
+                sku: 'N1',
+                rating: 5,
+                title: 'A',
+                comment: 'Photo A',
+                updatedAt: '2026-01-01T00:00:00Z',
+                imageUrl: 'https://f.nooncdn.com/d.jpg',
+                isImageOnly: true,
+              },
+              {
+                id: 'r2',
+                uid: 'r2',
+                sku: 'N1',
+                rating: 4,
+                title: 'B',
+                comment: 'Photo B',
+                updatedAt: '2026-01-02T00:00:00Z',
+                imageUrl: 'https://f.nooncdn.com/c.jpg',
+                isImageOnly: true,
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`unexpected images page ${page}`);
+    },
+  };
+  const result = await fetchReviews(mockSession, {
+    site: 'uae-en',
+    sku: 'N1',
+    mode: 'images',
+    pages: 2,
+    withAiSummary: true,
+  });
+  assert.equal(result.mode, 'images');
+  assert.equal(result.dataSource, 'trust_api_images_list');
+  assert.equal(result.reviewScope, 'images_only');
+  assert.equal(result.pagesFetched, 2);
+  assert.equal(result.endPage, 2);
+  assert.equal(result.rawPhotoRowCount, 5);
+  assert.equal(result.uniqueReviewCount, 2);
+  assert.equal(result.duplicatePhotoRowCount, 3);
+  assert.equal(result.totalCount, 2);
+  assert.equal(result.rawTotalPhotoRows, 5);
+  assert.equal(result.hasMore, false);
+  assert.equal(result.pagesCapped, false);
+  assert.equal(result.reviews.length, 2);
+  const r1 = result.reviews.find((r) => r.uid === 'r1');
+  assert.equal(r1.id, 'r1');
+  assert.deepEqual(r1.images, [
+    'https://f.nooncdn.com/a.jpg',
+    'https://f.nooncdn.com/b.jpg',
+    'https://f.nooncdn.com/d.jpg',
+  ]);
+  assert.equal(r1.variant_label, '1 TB');
+  assert.equal(r1.attribution_source, 'variant_tag');
+  assert.equal(r1.isImageOnly, true);
+  assert.equal(r1.isVerifiedPurchase, true);
+  assert.deepEqual(result.reviews.find((r) => r.uid === 'r2').images, [
+    'https://f.nooncdn.com/c.jpg',
+  ]);
+  assert.equal(result.variantBreakdown[0].key, '1 TB');
+  assert.equal(result.variantBreakdown[0].reviewCount, 1);
+  assert.ok(result.caveats.some((c) => /photo-bearing|photo/i.test(c)));
+  assert.ok(result.caveats.some((c) => /deduplicated by uid/i.test(c)));
+  const imagesCalls = calls.filter((c) => c.url.includes('/images-list'));
+  assert.equal(imagesCalls.length, 2);
+  assert.equal(imagesCalls[0].url, 'https://www.noon.com/_vs/mp/mp-trust-api/product-reviews/sku/images-list');
+  assert.equal(imagesCalls[0].method, 'POST');
+  assert.equal(imagesCalls[0].body.sku, 'N1');
+  assert.equal(imagesCalls[0].body.page, undefined);
+  assert.equal(imagesCalls[0].body.grouped, true);
+  assert.equal(imagesCalls[1].body.page, 2);
+  assert.equal(result.aiSummary.reviewsSummary, 'Images summary.');
+});
+
+test('v1.5 fetchReviewsBatch: checkpoint resume, WAF 0-retry partial result, summary/review flattening and 3-sheet XLSX', async () => {
+  const makeSession = ({ failSku = null, forbiddenSkus = [] } = {}) => {
+    const pdpSkus = [];
+    return {
+      pdpSkus,
+      async fetchApiJson({ url }) {
+        if (url.includes('/ai-summary/get')) {
+          return { data: { showSummary: true, reviewsSummary: 'sum' } };
+        }
+        const match = url.match(/\/u\/-\/([^/]+)\/p\//);
+        const sku = match ? decodeURIComponent(match[1]) : url;
+        pdpSkus.push(sku);
+        if (forbiddenSkus.includes(sku)) {
+          throw new Error(`${sku} must be skipped via checkpoint resume`);
+        }
+        if (failSku === sku) {
+          throw new NoonToolError(
+            ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+            `blocked on ${sku}`,
+            'verify manually',
+            { status: 403 },
+          );
+        }
+        return {
+          data: {
+            product: {
+              sku,
+              product_title: `Product ${sku}`,
+              canonical_url: `/uae-en/product-${sku.toLowerCase()}/${sku}/p/`,
+              offer_code: 'o1',
+              product_rating: { value: 4.5, count: 100 },
+            },
+          },
+        };
+      },
+      async loadPageSnapshot({ url }) {
+        const segments = new URL(url).pathname.split('/').filter(Boolean);
+        const sku = decodeURIComponent(segments[segments.length - 1]);
+        if (forbiddenSkus.includes(sku)) {
+          throw new Error(`${sku} must be skipped via checkpoint resume`);
+        }
+        if (failSku === sku) {
+          throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, `blocked on ${sku}`, null, {
+            status: 403,
+          });
+        }
+        return {
+          reviewLoaderData: {
+            reviewList: {
+              skuInfo: {
+                productGroupVariant: [
+                  { code: 'capacity', title: 'Capacity', value: '128 GB' },
+                ],
+              },
+              summary: {
+                rating: 4.5,
+                count: 100,
+                commentCount: 20,
+                totalCommentCount: 80,
+                internalCommentCount: 12,
+                externalCommentCount: 8,
+                imageOnlyCount: 3,
+              },
+              breakdown: [
+                { rating: 5, count: 10, commentCount: 6 },
+                { rating: 4, count: 10, commentCount: 4 },
+              ],
+              list: [
+                {
+                  uid: `${sku}-r1`,
+                  sku,
+                  rating: 5,
+                  title: 'T',
+                  comment: 'C',
+                  updatedAt: '2026-01-01T00:00:00Z',
+                  images: ['a.jpg', 'b.jpg'],
+                  productGroupVariant: [
+                    { code: 'capacity', title: 'Capacity', value: '128 GB' },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+      },
+    };
+  };
+  const dir = await makeTempDir('reviews-batch-v15-');
+  try {
+    const checkpointPath = path.join(dir, 'reviews.checkpoint.jsonl');
+    const skus = ['N1', 'N2', 'N3'];
+    const run1Session = makeSession({ failSku: 'N2' });
+    let run1Error = null;
+    try {
+      await fetchReviewsBatch(run1Session, {
+        site: 'uae-en',
+        skus,
+        mode: 'full',
+        checkpointPath,
+      });
+    } catch (err) {
+      run1Error = err;
+    }
+    assert.ok(run1Error instanceof NoonToolError);
+    assert.equal(run1Error.code, ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED);
+    assert.deepEqual(run1Session.pdpSkus, ['N1', 'N2']);
+    const partial = run1Error.details.partialResult;
+    assert.equal(partial.stoppedByWaf, true);
+    assert.equal(partial.completedCount, 1);
+    assert.deepEqual(partial.remainingSkus, ['N2', 'N3']);
+    assert.equal(partial.summaryRows.length, 1);
+    assert.equal(partial.reviewRows.length, 1);
+    assert.equal(partial.checkpointPath, checkpointPath);
+    const checkpointLines1 = (await fs.readFile(checkpointPath, 'utf8'))
+      .trim()
+      .split(/\r?\n/);
+    assert.equal(checkpointLines1.length, 1);
+    const checkpointEntry1 = JSON.parse(checkpointLines1[0]);
+    assert.equal(checkpointEntry1.sku, 'N1');
+    assert.equal(checkpointEntry1.ok, true);
+    assert.equal(checkpointEntry1.summaryRow.sku, 'N1');
+    assert.equal(checkpointEntry1.reviewRows.length, 1);
+
+    const row1 = partial.summaryRows[0];
+    assert.equal(row1.sku, 'N1');
+    assert.equal(row1.site, 'uae-en');
+    assert.equal(row1.mode, 'full');
+    assert.equal(row1.grouped, false, 'batch grouped defaults to false');
+    assert.equal(row1.variant_label, '128 GB');
+    assert.equal(row1.family_rating_value, 4.5);
+    assert.equal(row1.family_rating_count, 100);
+    assert.equal(row1.family_comment_count, 80);
+    assert.equal(row1.variant_comment_count, 20);
+    assert.equal(row1.variant_comment_count_source, 'grouped_false_summary');
+    assert.equal(row1.variant_comment_share_pct, 25);
+    assert.equal(row1.internal_comment_count, 12);
+    assert.equal(row1.external_comment_count, 8);
+    assert.equal(row1.image_only_count, 3);
+    assert.equal(row1.star_5_comments, 6);
+    assert.equal(row1.star_4_comments, 4);
+    assert.equal(row1.star_3_comments, null);
+    assert.equal(row1.fetched_unique_reviews, 1);
+    assert.equal(row1.raw_row_count, 1);
+    assert.equal(row1.duplicate_count, 0);
+    assert.equal(row1.pages_fetched, 1);
+    assert.equal(row1.total_pages, null);
+    assert.equal(row1.pages_capped, false);
+    assert.equal(row1.data_source, 'customer_reviews_ssr');
+    assert.ok(row1.reviews_url.includes('/customer-reviews/product-n1/N1/'));
+    const reviewRow1 = partial.reviewRows[0];
+    assert.equal(reviewRow1.queried_sku, 'N1');
+    assert.equal(reviewRow1.review_sku, 'N1');
+    assert.equal(reviewRow1.uid, 'N1-r1');
+    assert.equal(reviewRow1.rating, 5);
+    assert.equal(reviewRow1.updated_at, '2026-01-01T00:00:00Z');
+    assert.equal(reviewRow1.variant_label, '128 GB');
+    assert.equal(reviewRow1.attribution_source, 'variant_tag');
+    assert.equal(reviewRow1.matched_target_sku, true);
+    assert.equal(reviewRow1.image_count, 2);
+    assert.equal(reviewRow1.is_image_only, false);
+
+    const run2Session = makeSession({ forbiddenSkus: ['N1'] });
+    const run2 = await fetchReviewsBatch(run2Session, {
+      site: 'uae-en',
+      skus,
+      mode: 'full',
+      checkpointPath,
+    });
+    assert.deepEqual(run2Session.pdpSkus, ['N2', 'N3']);
+    assert.equal(run2.totalRequested, 3);
+    assert.equal(run2.resumedCount, 1);
+    assert.equal(run2.fetchedCount, 2);
+    assert.equal(run2.succeededCount, 2);
+    assert.equal(run2.failedCount, 0);
+    assert.deepEqual(run2.summaryRows.map((r) => r.sku), ['N1', 'N2', 'N3']);
+    assert.equal(run2.reviewRows.length, 3);
+    assert.equal(run2.summaryRowCount, 3);
+    assert.equal(run2.reviewRowCount, 3);
+    const checkpointLines2 = (await fs.readFile(checkpointPath, 'utf8'))
+      .trim()
+      .split(/\r?\n/);
+    assert.equal(checkpointLines2.length, 3);
+
+    const xlsxPath = path.join(dir, 'reviews-batch.xlsx');
+    await exportDataToFile(xlsxPath, run2.summaryRows, {
+      format: 'xlsx',
+      sheetName: 'Summary',
+      extraSheets: [{ name: 'Reviews', rows: run2.reviewRows }],
+      meta: {
+        command: 'reviews batch',
+        site: 'uae-en',
+        currency: 'AED',
+        summaryRowCount: run2.summaryRows.length,
+        reviewRowCount: run2.reviewRows.length,
+      },
+    });
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(xlsxPath);
+    assert.deepEqual(workbook.worksheets.map((sheet) => sheet.name), [
+      'Summary',
+      'Reviews',
+      'Meta',
+    ]);
+    assert.equal(workbook.getWorksheet('Summary').rowCount, 4);
+    assert.equal(workbook.getWorksheet('Reviews').rowCount, 4);
+    assert.equal(workbook.getWorksheet('Meta').getRow(1).getCell(1).value, 'field');
+
+    // Non-WAF per-SKU errors continue and are reported in errors.
+    const nonWafSession = {
+      async fetchApiJson() {
+        throw new Error('temporary upstream issue');
+      },
+      async loadPageSnapshot() {
+        throw new Error('temporary upstream issue');
+      },
+    };
+    const nonWaf = await fetchReviewsBatch(nonWafSession, {
+      site: 'uae-en',
+      skus: ['N7'],
+      mode: 'full',
+    });
+    assert.equal(nonWaf.failedCount, 1);
+    assert.equal(nonWaf.errors.length, 1);
+    assert.equal(nonWaf.errors[0].sku, 'N7');
+    assert.ok(nonWaf.errors[0].error.includes('temporary upstream issue'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.5 fx: BOC currency map, parseFxPair, parseBocWhpjHtml, BOC AED/SAR/CNY inversion, jsDelivr fallback and WAF 403', async () => {
+  assert.equal(BOC_CURRENCY_MAP['阿联酋迪拉姆'], 'AED');
+  assert.equal(BOC_CURRENCY_MAP['沙特里亚尔'], 'SAR');
+  assert.equal(BOC_CURRENCY_MAP['港元'], 'HKD');
+  assert.equal(BOC_CURRENCY_MAP['港币'], 'HKD');
+  assert.equal(BOC_CURRENCY_MAP['美元'], 'USD');
+
+  assert.deepEqual(parseFxPair({ pair: 'aed/cny' }), {
+    pair: 'AED/CNY',
+    base: 'AED',
+    quote: 'CNY',
+  });
+  assert.deepEqual(parseFxPair({ pair: 'aed-cny' }), {
+    pair: 'AED/CNY',
+    base: 'AED',
+    quote: 'CNY',
+  });
+  assert.deepEqual(parseFxPair({ pair: 'aed_cny' }), {
+    pair: 'AED/CNY',
+    base: 'AED',
+    quote: 'CNY',
+  });
+  assert.deepEqual(parseFxPair({ pair: 'aedcny' }), {
+    pair: 'AED/CNY',
+    base: 'AED',
+    quote: 'CNY',
+  });
+  assert.deepEqual(parseFxPair({ base: 'sar' }), {
+    pair: 'SAR/CNY',
+    base: 'SAR',
+    quote: 'CNY',
+  });
+  assert.deepEqual(parseFxPair({ site: 'egypt-en' }), {
+    pair: 'EGP/CNY',
+    base: 'EGP',
+    quote: 'CNY',
+  });
+  assert.deepEqual(parseFxPair({}), { pair: 'AED/CNY', base: 'AED', quote: 'CNY' });
+  for (const bad of [
+    { pair: 'AED' },
+    { pair: 'AED/CN' },
+    { pair: 'EURO/USD' },
+    { base: 'US' },
+    { base: 'AED', quote: 'CNY1' },
+  ]) {
+    assert.throws(
+      () => parseFxPair(bad),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+    );
+  }
+
+  const BOC_HTML = `<html><body><table>
+    <tr><th>货币名称</th><th>现汇买入价</th><th>现钞买入价</th><th>现汇卖出价</th><th>现钞卖出价</th><th>中行折算价</th><th>发布时间</th><th>发布日期</th></tr>
+    <tr><td>阿联酋迪拉姆</td><td>198.00</td><td>191.00</td><td>200.00</td><td>200.00</td><td>199.00</td><td>2026.01.02</td><td>10:30:00</td></tr>
+    <tr><td>沙特里亚尔</td><td>190.00</td><td>184.00</td><td>192.00</td><td>192.00</td><td>191.00</td><td>2026.01.02 10:30:00</td><td></td></tr>
+    <tr><td>美元</td><td>710.00</td><td></td><td>712.00</td><td>712.00</td><td>711.00</td><td>2026.01.02 10:30:00</td></tr>
+    <tr><td>未知币种</td><td>1.00</td><td>1.00</td><td>1.00</td><td>1.00</td><td>1.00</td><td>2026.01.02 10:30:00</td></tr>
+  </table></body></html>`;
+  const parsed = parseBocWhpjHtml(BOC_HTML);
+  assert.equal(parsed.size, 3);
+  const aedQuote = parsed.get('AED');
+  assert.equal(aedQuote.code, 'AED');
+  assert.equal(aedQuote.currencyNameZh, '阿联酋迪拉姆');
+  assert.equal(aedQuote.spotBuyPer100, 198);
+  assert.equal(aedQuote.cashBuyPer100, 191);
+  assert.equal(aedQuote.spotSellPer100, 200);
+  assert.equal(aedQuote.cashSellPer100, 200);
+  assert.equal(aedQuote.bocConversionPer100, 199);
+  assert.equal(aedQuote.publishedAt, '2026.01.02 10:30:00');
+  assert.equal(parsed.get('SAR').spotSellPer100, 192);
+  assert.equal(parsed.get('SAR').publishedAt, '2026.01.02 10:30:00');
+  assert.equal(parsed.get('USD').cashBuyPer100, null);
+  assert.equal(parsed.has('EGP'), false);
+
+  const calls = [];
+  const bocImpl = async (url, opts) => {
+    calls.push({ url, opts });
+    if (url.includes('www.boc.cn')) return BOC_HTML;
+    throw new Error(`unexpected URL ${url}`);
+  };
+  const aed = await fetchFxRate({
+    pair: 'AED/CNY',
+    source: 'auto',
+    quoteType: 'spot_sell',
+    fetchTextImpl: bocImpl,
+    timeoutMs: 4321,
+  });
+  assert.equal(aed.pair, 'AED/CNY');
+  assert.equal(aed.base, 'AED');
+  assert.equal(aed.quote, 'CNY');
+  assert.equal(aed.source, 'boc');
+  assert.equal(aed.quoteType, 'spot_sell');
+  assert.equal(aed.rate, 2);
+  assert.equal(aed.inverseRate, 0.5);
+  assert.equal(aed.publishedAt, '2026.01.02 10:30:00');
+  assert.equal(aed.bocQuotes.spotBuyPer100, 198);
+  assert.equal(aed.bocQuotes.cashBuyPer100, 191);
+  assert.equal(aed.bocQuotes.spotSellPer100, 200);
+  assert.equal(aed.bocQuotes.cashSellPer100, 200);
+  assert.equal(aed.bocQuotes.bocConversionPer100, 199);
+  assert.equal(aed.bocQuotes.spotBuy, 1.98);
+  assert.equal(aed.bocQuotes.cashBuy, 1.91);
+  assert.equal(aed.bocQuotes.spotSell, 2);
+  assert.equal(aed.bocQuotes.bocConversion, 1.99);
+  assert.equal(aed.bocQuotes.publishedAt, '2026.01.02 10:30:00');
+  assert.equal(calls[0].url, 'https://www.boc.cn/sourcedb/whpj/');
+  assert.equal(calls[0].opts.proxyUrl, undefined);
+  assert.equal(calls[0].opts.timeoutMs, 4321);
+
+  const sar = await fetchFxRate({
+    pair: 'SAR-CNY',
+    quoteType: 'spot_sell',
+    fetchTextImpl: bocImpl,
+  });
+  assert.equal(sar.rate, 1.92);
+  assert.equal(sar.inverseRate, 0.520833);
+  const sarCashBuy = await fetchFxRate({
+    pair: 'SAR/CNY',
+    quoteType: 'cash_buy',
+    fetchTextImpl: bocImpl,
+  });
+  assert.equal(sarCashBuy.rate, 1.84);
+  const cnyAed = await fetchFxRate({
+    pair: 'CNY/AED',
+    quoteType: 'spot_sell',
+    fetchTextImpl: bocImpl,
+  });
+  assert.equal(cnyAed.base, 'CNY');
+  assert.equal(cnyAed.quote, 'AED');
+  assert.equal(cnyAed.rate, 0.5);
+  assert.equal(cnyAed.inverseRate, 2);
+  assert.equal(cnyAed.bocQuotes.spotSellPer100, 200);
+  const usdCashBuy = await fetchFxRate({
+    pair: 'USD/CNY',
+    quoteType: 'cash_buy',
+    fetchTextImpl: bocImpl,
+  });
+  assert.equal(usdCashBuy.rate, 7.12, 'empty quote cell falls back to spot sell/conversion/spot buy');
+  assert.equal(usdCashBuy.quoteType, 'cash_buy');
+
+  const fallbackUrls = [];
+  const fallbackImpl = async (url) => {
+    fallbackUrls.push(url);
+    if (url.includes('www.boc.cn')) return BOC_HTML;
+    if (url.includes('cdn.jsdelivr.net')) {
+      return JSON.stringify({ date: '2026-01-05', egp: { cny: 0.15 } });
+    }
+    throw new Error(`unexpected URL ${url}`);
+  };
+  const egp = await fetchFxRate({
+    pair: 'EGP/CNY',
+    source: 'auto',
+    fetchTextImpl: fallbackImpl,
+  });
+  assert.equal(egp.source, 'jsdelivr');
+  assert.equal(egp.quoteType, 'mid_market');
+  assert.equal(egp.rate, 0.15);
+  assert.equal(egp.inverseRate, 6.666667);
+  assert.equal(egp.publishedAt, '2026-01-05');
+  assert.equal(egp.bocQuotes, null);
+  assert.equal(egp.fallbackFrom, 'boc');
+  assert.equal(egp.fallbackReason, 'currency_not_listed_on_boc');
+  assert.equal(fallbackUrls.length, 2);
+  assert.equal(
+    fallbackUrls[1],
+    'https://cdn.jsdelivr.net/npm/@fawazahmed0/currency-api@latest/v1/currencies/egp.json',
+  );
+
+  const bocOnlyCalls = [];
+  await assert.rejects(
+    () =>
+      fetchFxRate({
+        pair: 'EGP/CNY',
+        source: 'boc',
+        fetchTextImpl: async (url) => {
+          bocOnlyCalls.push(url);
+          return BOC_HTML;
+        },
+      }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      /not listed on BOC WHPJ/i.test(err.message) &&
+      /--source auto|--source jsdelivr/i.test(err.remediation),
+  );
+  assert.equal(bocOnlyCalls.length, 1);
+
+  let wafCalls = 0;
+  await assert.rejects(
+    () =>
+      fetchFxRate({
+        pair: 'AED/CNY',
+        fetchTextImpl: async () => {
+          wafCalls += 1;
+          return { status: 403, text: 'blocked' };
+        },
+      }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED &&
+      err.details?.status === 403,
+  );
+  assert.equal(wafCalls, 1, 'HTTP 403 must stop immediately with 0 retries');
+  let waf429Calls = 0;
+  await assert.rejects(
+    () =>
+      fetchFxRate({
+        pair: 'AED/CNY',
+        fetchTextImpl: async () => {
+          waf429Calls += 1;
+          return { status: 429, text: 'too many requests' };
+        },
+      }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.equal(waf429Calls, 1);
+
+  let identityCalls = 0;
+  const identity = await fetchFxRate({
+    pair: 'AED/AED',
+    fetchTextImpl: async () => {
+      identityCalls += 1;
+      return '';
+    },
+  });
+  assert.equal(identity.source, 'identity');
+  assert.equal(identity.quoteType, 'identity');
+  assert.equal(identity.rate, 1);
+  assert.equal(identity.inverseRate, 1);
+  assert.equal(identity.bocQuotes, null);
+  assert.equal(identityCalls, 0);
+
+  let invalidCalls = 0;
+  const invalidImpl = async () => {
+    invalidCalls += 1;
+    return '';
+  };
+  for (const opts of [
+    { pair: 'AED/CNY', source: 'bogus' },
+    { pair: 'AED/CNY', quoteType: 'bogus' },
+    { pair: 'BAD' },
+  ]) {
+    await assert.rejects(
+      () => fetchFxRate({ ...opts, fetchTextImpl: invalidImpl }),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+    );
+  }
+  assert.equal(invalidCalls, 0, 'invalid fx args must fail before any network call');
+});
+
+test('v1.5 CLI smoke: reviews --no-grouped/--mode/--page/--pages validation and fx invalid pair/source/quote-type validation', async () => {
+  const cli = path.join(REPO_ROOT, 'bin', 'noon.mjs');
+  const help = await runProcessWithFiles([cli, '--help']);
+  assert.equal(help.code, 0, help.stderr);
+  const helpEnvelope = JSON.parse(help.stdout);
+  const usage = helpEnvelope.data.usage;
+  for (const required of [
+    '--no-grouped',
+    '--mode full|images',
+    '--all-pages',
+    '--page <n>',
+    '--pages 1..20',
+    '--images-only',
+    'noon reviews --batch',
+    'noon fx',
+    '--pair AED/CNY',
+    '--quote-type spot_sell|spot_buy|boc_conversion|cash_sell|cash_buy',
+  ]) {
+    assert.ok(usage.includes(required), `help usage missing ${required}`);
+  }
+  assert.equal(helpEnvelope.data.version, '1.5.0');
+
+  const cases = [
+    ['reviews', '--no-grouped'],
+    ['reviews', 'N1', '--mode', 'bogus'],
+    ['reviews', 'N1', '--page', '0'],
+    ['reviews', 'N1', '--pages', '21'],
+    ['reviews', 'N1', '--pages', 'abc'],
+    ['fx', 'BADPAIR'],
+    ['fx', 'AED/CNY', '--source', 'bogus'],
+    ['fx', 'AED/CNY', '--quote-type', 'bogus'],
+  ];
+  for (const args of cases) {
+    const res = await runProcessWithFiles([cli, ...args]);
+    assert.equal(res.code, 1, `expected failure for ${args.join(' ')}: ${res.stdout}`);
+    const envelope = JSON.parse(res.stdout);
+    assert.equal(envelope.ok, false);
+    assert.equal(
+      envelope.error.code,
+      'INVALID_ARGS',
+      `expected INVALID_ARGS for ${args.join(' ')}, got ${envelope.error.code}: ${envelope.error.message}`,
+    );
+  }
+
+  const fxIdentity = await runProcessWithFiles([cli, 'fx', 'AED/AED']);
+  assert.equal(fxIdentity.code, 0, fxIdentity.stderr);
+  const fxEnvelope = JSON.parse(fxIdentity.stdout);
+  assert.equal(fxEnvelope.ok, true);
+  assert.equal(fxEnvelope.data.source, 'identity');
+  assert.equal(fxEnvelope.data.rate, 1);
+});
+
+test('v1.5 docs and skill sync mention reviews dual modes, grouped semantics, batch reviews, fx and 19 MCP tools', async () => {
+  const documents = [
+    await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8'),
+    await fs.readFile(path.join(REPO_ROOT, 'INSTALL_PROMPT.md'), 'utf8'),
+    await fs.readFile(path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'), 'utf8'),
+    await fs.readFile(path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'), 'utf8'),
+  ];
+  const skill = await fs.readFile(
+    path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const pluginSkill = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  assert.equal(skill, pluginSkill, 'root and plugin SKILL.md must be byte-identical');
+  for (const doc of documents) {
+    for (const required of [
+      '1.5.0',
+      '--mode full|images',
+      'grouped',
+      'family-level',
+      'noon reviews --batch',
+      'noon_reviews_batch',
+      'noon fx',
+      'noon_fx',
+      'Round 2 §0',
+      '19',
+    ]) {
+      assert.ok(doc.includes(required), `v1.5 doc missing "${required}"`);
+    }
+  }
+  const readme = documents[0];
+  const install = documents[1];
+  const fenceRe = /````markdown\r?\n([\s\S]*?)\r?\n````/;
+  assert.equal(readme.match(fenceRe)?.[1] || '', install.match(fenceRe)?.[1] || '');
 });

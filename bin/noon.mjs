@@ -29,14 +29,16 @@ import {
   fetchPdp,
   fetchPdpBatch,
   fetchReviews,
+  fetchReviewsBatch,
 } from '../src/core/noon-api.mjs';
 import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs';
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
 import { downloadProductImages } from '../src/core/image-downloader.mjs';
+import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.4.0';
+let packageVersion = '1.5.0';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -65,8 +67,16 @@ Usage:
        [--site uae-en] [--mode api|ssr|auto] [--format json|csv|xlsx]
   noon images <input-file> --out-dir <dir> [--limit N] [--interval-ms 300] [--overwrite]
        [--all-images] [--embed-xlsx <out.xlsx>] [--proxy <url>]
-  noon reviews <sku> [--site uae-en] [--ratings 1,2,3] [--verified] [--sort time|high|low|helpful]
-       [--grouped] [--with-ai-summary] [--format json|csv|xlsx] [--out <file>]
+  noon reviews <sku> [--site uae-en] [--mode full|images] [--page <n>] [--pages 1..20] [--all-pages]
+       [--ratings 1,2,3] [--verified] [--images-only] [--sort time|high|low|helpful]
+       [--grouped|--no-grouped] [--with-ai-summary] [--format json|csv|xlsx] [--out <file>]
+  noon reviews --batch <file> [--skus s1,s2] [--site uae-en] [--mode full|images]
+       [--page <n>] [--pages 1..20] [--all-pages] [--grouped|--no-grouped]
+       [--ratings 1,2,3] [--verified] [--images-only] [--sort time|high|low|helpful]
+       [--with-ai-summary] [--checkpoint <jsonl>] [--no-resume] [--format json|csv|xlsx] [--out <file>]
+  noon fx [pair] [--pair AED/CNY] [--base AED] [--quote CNY] [--site uae-en]
+       [--source auto|boc|jsdelivr] [--quote-type spot_sell|spot_buy|boc_conversion|cash_sell|cash_buy]
+       [--proxy <url>] [--format json|csv|xlsx] [--out <file>]
   noon market-summary [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
        [--pages 1..50] [--start-page <n>] [--exact-title <terms>] [--title-include <regex>] [--title-exclude <regex>] [--format json|csv|xlsx] [--out <file>]
   noon new-winners [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
@@ -152,6 +162,15 @@ const PARSE_OPTIONS = {
   ssr: { type: 'boolean' },
   'with-carousels': { type: 'boolean' },
   'no-carousels': { type: 'boolean' },
+  page: { type: 'string' },
+  'all-pages': { type: 'boolean' },
+  'no-grouped': { type: 'boolean' },
+  'images-only': { type: 'boolean' },
+  pair: { type: 'string' },
+  base: { type: 'string' },
+  quote: { type: 'string' },
+  source: { type: 'string' },
+  'quote-type': { type: 'string' },
 };
 
 function writeJson(value) {
@@ -376,6 +395,92 @@ async function exportPdpBatchResult(opts, result, command = 'pdp batch') {
   return { savedTo: exported.savedTo };
 }
 
+async function exportReviewsBatchResult(opts, result, command = 'reviews batch') {
+  const outPath = opts.out;
+  const format = resolveFormat(opts, outPath);
+  if (format !== 'json' && !outPath) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `--format ${format} requires --out <file path>.`,
+    );
+  }
+  if (!outPath) return { savedTo: null };
+  const savedTarget = path.resolve(String(outPath));
+  const meta = {
+    ...makeMeta(command, result, opts, { savedTo: savedTarget }),
+    summaryRowCount: (result.summaryRows ?? []).length,
+    reviewRowCount: (result.reviewRows ?? []).length,
+  };
+  if (format === 'json') {
+    await fs.promises.mkdir(path.dirname(savedTarget), { recursive: true });
+    if (opts['json-array']) {
+      await fs.promises.writeFile(
+        savedTarget,
+        JSON.stringify(result.summaryRows ?? [], null, 2),
+        'utf8',
+      );
+    } else {
+      await fs.promises.writeFile(
+        savedTarget,
+        JSON.stringify(
+          {
+            meta,
+            summaryRows: result.summaryRows ?? [],
+            reviewRows: result.reviewRows ?? [],
+            reviewRowCount: (result.reviewRows ?? []).length,
+          },
+          null,
+          2,
+        ),
+        'utf8',
+      );
+    }
+    return { savedTo: savedTarget };
+  }
+  if (format === 'csv') {
+    const exported = await exportDataToFile(outPath, result.summaryRows ?? [], {
+      format,
+      sheetName: 'Summary',
+      meta,
+    });
+    return { savedTo: exported.savedTo };
+  }
+  const exported = await exportDataToFile(outPath, result.summaryRows ?? [], {
+    format,
+    sheetName: 'Summary',
+    extraSheets: [{ name: 'Reviews', rows: result.reviewRows ?? [] }],
+    meta,
+  });
+  return { savedTo: exported.savedTo };
+}
+
+function validateReviewsCliOptions(opts) {
+  const mode = String(opts.mode ?? 'full').trim().toLowerCase() || 'full';
+  if (!['full', 'auto', 'ssr', 'images'].includes(mode)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid reviews mode "${opts.mode}". Use full or images.`,
+      'Pass --mode full|images (auto/ssr are accepted as aliases for full).',
+    );
+  }
+  const page = parseNumberOption(opts.page, 'page');
+  if (page !== undefined && (!Number.isInteger(page) || page < 1)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid review page "${opts.page}". Must be an integer >= 1.`,
+    );
+  }
+  const pages = parseNumberOption(opts.pages, 'pages');
+  if (pages !== undefined && (!Number.isInteger(pages) || pages < 1 || pages > 20)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid review pages "${opts.pages}". Must be an integer between 1 and 20.`,
+      'Pass --pages 1..20 (or --all-pages to fetch up to 20 pages and stop early at the last page).',
+    );
+  }
+  return { mode, page, pages };
+}
+
 function resolveSnapshotTargetFilter(opts) {
   const rawQuery = opts.query || opts.keyword;
   let targetKey = opts.target || null;
@@ -397,7 +502,7 @@ async function runCommand(opts, positionals) {
         makeMeta('help', null, opts),
         { version: packageVersion, usage: USAGE, commands: [
           'browser start|status|stop', 'doctor', 'categories', 'category', 'search', 'suggest',
-          'pdp', 'images', 'reviews', 'market-summary', 'new-winners',
+          'pdp', 'images', 'reviews', 'fx', 'market-summary', 'new-winners',
           'snapshot save|list|diff|history',
         ] },
       ),
@@ -780,18 +885,88 @@ async function runCommand(opts, positionals) {
   }
 
   if (command === 'reviews') {
+    const groupedOpt = opts['no-grouped'] ? false : opts.grouped ? true : undefined;
+    const validated = validateReviewsCliOptions(opts);
+    if (opts.batch || opts.skus) {
+      const checkpointPath =
+        opts.checkpoint ||
+        (opts.out ? `${path.resolve(String(opts.out))}.checkpoint.jsonl` : null);
+      let batchResult;
+      try {
+        batchResult = await withSession(opts, (session) =>
+          fetchReviewsBatch(session, {
+            site: opts.site,
+            skus: opts.skus,
+            inputPath: opts.batch,
+            mode: validated.mode,
+            grouped: groupedOpt,
+            page: validated.page,
+            pages: validated.pages,
+            allPages: Boolean(opts['all-pages']),
+            ratings: opts.ratings,
+            verifiedOnly: Boolean(opts.verified),
+            imagesOnly: Boolean(opts['images-only']),
+            sort: opts.sort,
+            withAiSummary: Boolean(opts['with-ai-summary']),
+            checkpointPath,
+            resume: !opts['no-resume'],
+          }),
+        );
+      } catch (err) {
+        const partial = err?.details?.partialResult;
+        if (
+          err instanceof NoonToolError &&
+          err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED &&
+          partial
+        ) {
+          let savedTo = null;
+          if (
+            opts.out &&
+            ((partial.summaryRows?.length ?? 0) > 0 || (partial.reviewRows?.length ?? 0) > 0)
+          ) {
+            const exported = await exportReviewsBatchResult(opts, partial, 'reviews batch');
+            savedTo = exported.savedTo;
+          }
+          throw new NoonToolError(err.code, err.message, err.remediation, {
+            ...(err.details && typeof err.details === 'object' ? err.details : {}),
+            savedTo,
+            checkpointPath: partial.checkpointPath ?? checkpointPath,
+          });
+        }
+        throw err;
+      }
+      const exported = await exportReviewsBatchResult(opts, batchResult, 'reviews batch');
+      const meta = makeMeta('reviews batch', batchResult, opts, exported);
+      meta.summaryRowCount = (batchResult.summaryRows ?? []).length;
+      meta.reviewRowCount = (batchResult.reviewRows ?? []).length;
+      return {
+        envelope: makeOkEnvelope(
+          meta,
+          exported.savedTo ? { ...batchResult, savedTo: exported.savedTo } : batchResult,
+        ),
+        exitCode: 0,
+      };
+    }
     const sku = positionals[1];
     if (!sku) {
-      throw new NoonToolError(ERROR_CODES.INVALID_ARGS, 'Usage: noon reviews <sku> [--site <site>]');
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'Usage: noon reviews <sku> [--site <site>] or noon reviews --batch <file>',
+      );
     }
     const result = await withSession(opts, (session) =>
       fetchReviews(session, {
         site: opts.site,
         sku,
+        mode: validated.mode,
+        page: validated.page,
+        pages: validated.pages,
+        allPages: Boolean(opts['all-pages']),
         ratings: opts.ratings,
         verifiedOnly: Boolean(opts.verified),
+        imagesOnly: Boolean(opts['images-only']),
         sort: opts.sort,
-        grouped: opts.grouped,
+        grouped: groupedOpt,
         withAiSummary: Boolean(opts['with-ai-summary']),
       }),
     );
@@ -801,6 +976,31 @@ async function runCommand(opts, positionals) {
     });
     const meta = makeMeta('reviews', result, opts, exported);
     return { envelope: makeOkEnvelope(meta, { ...result, savedTo: exported.savedTo }), exitCode: 0 };
+  }
+
+  if (command === 'fx') {
+    const result = await fetchFxRate({
+      pair: positionals[1] || opts.pair,
+      base: opts.base,
+      quote: opts.quote,
+      site: opts.site,
+      source: opts.source || 'auto',
+      quoteType: opts['quote-type'] || 'spot_sell',
+      proxyUrl: opts.proxy,
+    });
+    const exported = await maybeExport(opts, result, [result], 'Fx', {
+      command: 'fx',
+      listKey: null,
+      rawData: result,
+    });
+    const meta = makeMeta('fx', result, opts, exported);
+    return {
+      envelope: makeOkEnvelope(
+        meta,
+        exported.savedTo ? { ...result, savedTo: exported.savedTo } : result,
+      ),
+      exitCode: 0,
+    };
   }
 
   if (command === 'market-summary') {
