@@ -40,6 +40,7 @@ import {
   buildCatalogApiUrl,
   DEFAULT_SWEEP_SORTS,
   parseSortList,
+  buildExactTitleRegex,
   fetchCategory,
   fetchSearch,
   fetchSuggestions,
@@ -65,7 +66,13 @@ import {
   rankAndLimitProducts,
 } from '../src/core/analytics.mjs';
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
-import { exportDataToFile } from '../src/core/exporters.mjs';
+import { exportDataToFile, trimFacetsForInline } from '../src/core/exporters.mjs';
+import {
+  assertAllowedImageUrl,
+  detectImageFormat,
+  extractImageTargets,
+  downloadProductImages,
+} from '../src/core/image-downloader.mjs';
 
 const TMP_ROOT = path.join(process.cwd(), 'tests', '.tmp-toolkit');
 const REPO_ROOT = process.cwd();
@@ -1175,12 +1182,16 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.ok(helpEnvelope.data.usage.includes('--rank-by'));
   assert.ok(helpEnvelope.data.usage.includes('--top'));
   assert.ok(helpEnvelope.data.usage.includes('--replace-today'));
+  assert.ok(helpEnvelope.data.usage.includes('noon images'));
+  assert.ok(helpEnvelope.data.usage.includes('--start-page'));
+  assert.ok(helpEnvelope.data.usage.includes('--exact-title'));
+  assert.ok(helpEnvelope.data.usage.includes('1..50'));
 
   const version = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon.mjs'), '--version']);
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.3.0');
+  assert.equal(versionEnvelope.data.version, '1.4.0');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1306,7 +1317,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
-  assert.equal(init.result.serverInfo.version, '1.3.0');
+  assert.equal(init.result.serverInfo.version, '1.4.0');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1321,6 +1332,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
     'noon_suggest',
     'noon_pdp',
     'noon_pdp_batch',
+    'noon_download_images',
     'noon_reviews',
     'noon_market_summary',
     'noon_new_winners',
@@ -1331,7 +1343,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   ]) {
     assert.ok(toolNames.includes(required), `MCP tool missing: ${required}`);
   }
-  assert.ok(toolNames.length >= 16);
+  assert.ok(toolNames.length >= 17);
 
   const toolByName = new Map(list.result.tools.map((t) => [t.name, t]));
   const propsOf = (name) => toolByName.get(name)?.inputSchema?.properties || {};
@@ -1348,6 +1360,9 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.ok(propsOf('noon_search').keepOffers, 'noon_search must expose keepOffers');
   assert.ok(propsOf('noon_search').rankBy, 'noon_search must expose rankBy');
   assert.ok(propsOf('noon_search').top, 'noon_search must expose top');
+  assert.ok(propsOf('noon_search').startPage, 'noon_search must expose startPage');
+  assert.ok(propsOf('noon_search').exactTitle, 'noon_search must expose exactTitle');
+  assert.ok(propsOf('noon_search').includeFacets, 'noon_search must expose includeFacets');
   assert.ok(propsOf('noon_pdp').mode, 'noon_pdp must expose mode');
   assert.ok(propsOf('noon_pdp').withCarousels, 'noon_pdp must expose withCarousels');
   assert.ok(propsOf('noon_pdp_batch').skus, 'noon_pdp_batch must expose skus');
@@ -1356,6 +1371,14 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   assert.ok(propsOf('noon_pdp_batch').outPath, 'noon_pdp_batch must expose outPath');
   assert.ok(propsOf('noon_category').titleInclude, 'noon_category must expose titleInclude');
   assert.ok(propsOf('noon_category').titleExclude, 'noon_category must expose titleExclude');
+  assert.ok(propsOf('noon_category').startPage, 'noon_category must expose startPage');
+  assert.ok(propsOf('noon_category').exactTitle, 'noon_category must expose exactTitle');
+  assert.ok(propsOf('noon_category').includeFacets, 'noon_category must expose includeFacets');
+  assert.ok(propsOf('noon_download_images').outDir, 'noon_download_images must expose outDir');
+  assert.ok(propsOf('noon_download_images').inputPath, 'noon_download_images must expose inputPath');
+  assert.ok(propsOf('noon_download_images').items, 'noon_download_images must expose items');
+  assert.ok(propsOf('noon_download_images').embedXlsxPath, 'noon_download_images must expose embedXlsxPath');
+  assert.deepEqual(toolByName.get('noon_download_images').inputSchema.required || [], ['outDir']);
   assert.ok(propsOf('noon_snapshot_save').query, 'noon_snapshot_save must expose query');
   assert.ok(propsOf('noon_snapshot_save').keyword, 'noon_snapshot_save must expose keyword');
   assert.ok(
@@ -1392,7 +1415,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.3.0');
+  assert.equal(plugin.version, '1.4.0');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -3792,6 +3815,8 @@ test('v1.3 F-02: conditional coupon parsing, PDP normalization, SSR bestPriceDom
     capAmount: null,
     conditional: true,
     source: 'v3_discount_tags_estimated',
+    stackable: false,
+    couponRule: 'best_single_coupon_only',
   });
 
   const rak50Raw = {
@@ -3964,6 +3989,8 @@ test('v1.3 F-02: conditional coupon parsing, PDP normalization, SSR bestPriceDom
     note: 'Best Price with FIRST15',
     conditional: true,
     source: 'pdp_dom_best_price_v2',
+    stackable: false,
+    couponRule: 'best_single_coupon_only',
   });
   assert.deepEqual(ssrPdp.allCouponCodes, ['FIRST15', 'RAK50']);
   assert.deepEqual(ssrPdp.discountTags, []);
@@ -4670,4 +4697,755 @@ test('v1.3 F-11: docs truthfulness, SKILL byte-equality and embedded prompt sync
   assert.ok(report.includes('封顶 <= 10'));
   assert.ok(report.includes('low_stock_nudge_value'));
   assert.ok(report.includes('Best Price with offers'));
+});
+
+// ---------------------------------------------------------------------------
+// v1.4.0 feature tests
+// ---------------------------------------------------------------------------
+
+test('v1.4 F-01: PDP batch field parity, structured BSR, nudges/stock signals and stackable:false', async () => {
+  const productPayload = (sku) => ({
+    product: {
+      sku,
+      product_title: `Parity ${sku} SSD`,
+      long_description: 'Full long description text',
+      feature_bullets: ['Fast', 'Reliable', '5-year warranty'],
+      brand: 'Kingston',
+      brand_code: 'kingston',
+      category_code: 'electronics/ssd',
+      offer_code: 'o1',
+      images: [
+        `https://f.nooncdn.com/${sku}-1.jpg`,
+        `https://f.nooncdn.com/${sku}-2.jpg`,
+      ],
+      specifications: [{ name: 'Capacity', value: '1 TB' }],
+      best_seller: {
+        best_seller_explore_cta: {
+          rank: '#15',
+          category_code: 'Internal Solid State Drives',
+          title: '#15 in Internal Solid State Drives',
+        },
+      },
+      ai_overview: { summary: 'Great drive', bullets: ['Fast'] },
+      variants: [
+        {
+          variant: '1 TB',
+          offers: [
+            {
+              offer_code: 'o1',
+              sku,
+              store_name: 'Noon',
+              price: 600,
+              sale_price: 515,
+              stock: 0,
+              is_buyable: true,
+              low_stock_nudge_value: 2,
+              nudges: [
+                { code: 'stock_left', text: 'Only 2 left in stock' },
+                { code: 'selling_fast', text: 'Selling out fast' },
+                { code: 'price', text: 'Lowest price in 30 days' },
+                { code: 'cbs', text: '#15 in Internal Solid State Drives' },
+              ],
+              discount_tags: [
+                {
+                  code: 'FIRST15',
+                  title: 'Extra 15% off',
+                  detail: 'Extra 15% off your first order',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      product_rating: { value: 4.7, count: 241 },
+    },
+  });
+
+  const normalized = normalizePdpApiResponse(productPayload('N740'), {
+    siteConfig: resolveSite('uae-en'),
+    sku: 'N740',
+  });
+  assert.equal(normalized.bestSellerRank, '#15');
+  assert.equal(normalized.bsrNumeric, 15);
+  assert.equal(normalized.bsrCategory, 'Internal Solid State Drives');
+  assert.equal(normalized.lowStockNudge, 'Only 2 left in stock');
+  assert.equal(normalized.lowStockNudgeValue, 2);
+  assert.equal(normalized.isSellingFast, true);
+  assert.equal(normalized.lowestPriceWindow, '30_days');
+  assert.ok(Array.isArray(normalized.nudgesStructured));
+  assert.equal(normalized.nudgesStructured.length, 4);
+  assert.equal(normalized.bestPriceWithOffers.stackable, false);
+  assert.equal(normalized.bestPriceWithOffers.couponRule, 'best_single_coupon_only');
+
+  const nudgeFallbackPayload = {
+    product: {
+      sku: 'N741',
+      product_title: 'Nudge BSR SSD',
+      brand: 'Samsung',
+      variants: [
+        {
+          variant: '1 TB',
+          offers: [
+            {
+              offer_code: 'o1',
+              sku: 'N741',
+              store_name: 'Seller',
+              price: 100,
+              nudges: [{ code: 'cbs', text: '#16 in Internal Solid State Drives' }],
+            },
+          ],
+        },
+      ],
+    },
+  };
+  const fallbackNormalized = normalizePdpApiResponse(nudgeFallbackPayload, {
+    siteConfig: resolveSite('uae-en'),
+    sku: 'N741',
+  });
+  assert.equal(fallbackNormalized.bestSellerRank, '#16');
+  assert.equal(fallbackNormalized.bsrNumeric, 16);
+  assert.equal(fallbackNormalized.bsrCategory, 'Internal Solid State Drives');
+
+  const batchResult = await fetchPdpBatch(
+    {
+      async fetchApiJson() {
+        return { data: productPayload('N742') };
+      },
+      async loadPageSnapshot() {
+        throw new Error('SSR should not be used');
+      },
+    },
+    { site: 'uae-en', skus: ['N742'], mode: 'api', withCarousels: false },
+  );
+  assert.equal(batchResult.rows.length, 1);
+  const row = batchResult.rows[0];
+  assert.equal(row.best_seller_rank, '#15');
+  assert.equal(row.bsr_numeric, 15);
+  assert.equal(row.bsr_category, 'Internal Solid State Drives');
+  assert.equal(row.image_url, 'https://f.nooncdn.com/N742-1.jpg');
+  assert.equal(row.image_count, 2);
+  assert.equal(
+    row.image_urls,
+    'https://f.nooncdn.com/N742-1.jpg; https://f.nooncdn.com/N742-2.jpg',
+  );
+  assert.equal(row.description, 'Full long description text');
+  assert.equal(row.feature_bullets, 'Fast | Reliable | 5-year warranty');
+  assert.deepEqual(JSON.parse(row.ai_overview), {
+    summary: 'Great drive',
+    bullets: ['Fast'],
+  });
+  assert.equal(row.low_stock_nudge_value, 2);
+  assert.equal(row.is_selling_fast, true);
+  assert.equal(row.lowest_price_window, '30_days');
+  assert.ok(Array.isArray(row.nudges_structured));
+  assert.equal(row.best_price_stackable, false);
+  assert.equal(row.best_price_with_offers, 437.75);
+  assert.equal(row.best_price_coupon_code, 'FIRST15');
+  assert.equal(row.all_coupon_codes, 'FIRST15');
+  assert.equal(row.pdp_url, 'https://www.noon.com/uae-en/-/N742/p/');
+  assert.equal(row.rating_value, 4.7);
+  assert.equal(row.rating_count, 241);
+});
+
+test('v1.4 F-02: category pages 1..50 + startPage sharding, and search 1..10 validation', async () => {
+  const requestedPages = [];
+  const requestedUrls = [];
+  const mockSession = {
+    async fetchApiJson({ url }) {
+      requestedUrls.push(url);
+      const page = Number(new URL(url).searchParams.get('page'));
+      requestedPages.push(page);
+      return {
+        data: {
+          hits: [
+            {
+              sku: `C${page}`,
+              name: `Category SSD page ${page}`,
+              brand: 'Samsung',
+              price: 100,
+              sale_price: 90,
+            },
+          ],
+          nbHits: 200,
+          nbPages: 50,
+          hitsPerPage: 4,
+        },
+      };
+    },
+  };
+  const catalog = await fetchCategory(mockSession, {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    pages: 2,
+    startPage: 11,
+  });
+  assert.deepEqual(requestedPages, [11, 12]);
+  assert.equal(catalog.startPage, 11);
+  assert.equal(catalog.endPage, 12);
+  assert.equal(catalog.maxPagesAllowed, 50);
+  assert.equal(catalog.pagesFetched, 2);
+  assert.equal(catalog.filters.startPage, 11);
+  assert.deepEqual(catalog.items.map((item) => item.sku), ['C11', 'C12']);
+  assert.ok(requestedUrls.every((url) => url.includes('/u/electronics-and-mobiles/')));
+
+  const callsBeforeInvalid = requestedPages.length;
+  await assert.rejects(
+    () => fetchCategory(mockSession, { slugOrUrl: 'data-storage', pages: 51 }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      /category/i.test(err.message) &&
+      err.message.includes('50'),
+  );
+  await assert.rejects(
+    () => fetchSearch(mockSession, { query: 'ssd', pages: 11 }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      /search/i.test(err.message) &&
+      err.message.includes('10'),
+  );
+  await assert.rejects(
+    () => fetchSearch(mockSession, { query: 'ssd', startPage: 11 }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      /search/i.test(err.message) &&
+      err.message.includes('10'),
+  );
+  await assert.rejects(
+    () => fetchCategory(mockSession, { slugOrUrl: 'data-storage', startPage: 51 }),
+    (err) =>
+      err instanceof NoonToolError &&
+      err.code === ERROR_CODES.INVALID_ARGS &&
+      /category/i.test(err.message) &&
+      err.message.includes('50'),
+  );
+  await assert.rejects(
+    () => fetchCategory(mockSession, { slugOrUrl: 'data-storage', startPage: 0 }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.equal(
+    requestedPages.length,
+    callsBeforeInvalid,
+    'invalid pagination args must fail before any network fetch',
+  );
+});
+
+test('v1.4 F-03: buildExactTitleRegex word boundaries, exactTitle filtering and coverage percentages', async () => {
+  const exact = buildExactTitleRegex('msata|ngff');
+  assert.ok(exact.test('Kingston 256GB mSATA SSD'));
+  assert.ok(exact.test('M.2 NGFF 2280'));
+  assert.equal(exact.test('2.5 SATA SSD'), false);
+  assert.ok(buildExactTitleRegex('M.2').test('M.2 NVMe SSD'));
+  assert.equal(buildExactTitleRegex('M.2').test('M2 NVMe SSD'), false);
+  assert.ok(buildExactTitleRegex('2.5"').test('2.5" SATA SSD'));
+  assert.throws(
+    () => buildExactTitleRegex('   '),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+  assert.throws(
+    () => buildExactTitleRegex('||'),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+  );
+
+  const mockSession = {
+    async fetchApiJson() {
+      return {
+        data: {
+          hits: [
+            {
+              sku: 'T1',
+              name: 'Kingston 256GB mSATA SSD',
+              brand: 'Kingston',
+              price: 100,
+              nudges: [{ text: '#5 in Internal Solid State Drives' }],
+              rating_value: 4.5,
+              rating_count: 20,
+            },
+            {
+              sku: 'T2',
+              name: 'M.2 NGFF 2280 SSD',
+              brand: 'WD',
+              price: 120,
+              rating_value: 4.2,
+              rating_count: 10,
+            },
+            {
+              sku: 'T3',
+              name: '2.5 SATA SSD',
+              brand: 'Samsung',
+              price: 80,
+              rating_value: 4.0,
+              rating_count: 5,
+            },
+          ],
+          nbHits: 3,
+          nbPages: 1,
+          hitsPerPage: 3,
+        },
+      };
+    },
+  };
+  const catalog = await fetchCategory(mockSession, {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    pages: 1,
+    exactTitle: 'msata|ngff',
+  });
+  assert.deepEqual(catalog.items.map((item) => item.sku), ['T1', 'T2']);
+  assert.equal(catalog.filteredOutCount, 1);
+  assert.equal(catalog.titleMatchSharePct, 66.67);
+  assert.equal(catalog.filters.exactTitle, 'msata|ngff');
+  assert.equal(catalog.filters.startPage, 1);
+  assert.equal(catalog.bsrCoveragePct, 50);
+  assert.equal(catalog.ratedCoveragePct, 100);
+});
+
+test('v1.4 F-04: MCP inline facet trimming returns facetSummary and can preserve full facets', () => {
+  const facets = [
+    {
+      code: 'brand',
+      name: 'Brand',
+      data: [
+        { code: 'samsung', name: 'Samsung' },
+        { code: 'wd', name: 'WD' },
+      ],
+    },
+    { code: 'price', name: 'Price' },
+  ];
+  const result = { items: [{ sku: 'A' }], facets };
+  const inlineDefault = { ...result };
+  trimFacetsForInline(inlineDefault, {});
+  assert.equal(inlineDefault.facets, undefined);
+  assert.equal(inlineDefault.facetsOmittedInline, true);
+  assert.deepEqual(inlineDefault.facetSummary, [
+    { code: 'brand', name: 'Brand', optionCount: 2 },
+    { code: 'price', name: 'Price', optionCount: 0 },
+  ]);
+  assert.equal(result.facets.length, 2, 'source facets must stay untouched for outPath export');
+
+  const inlineFullCopy = { items: [{ sku: 'A' }], facets: [
+    { code: 'brand', name: 'Brand', data: [{ code: 'a', name: 'A' }] },
+  ] };
+  trimFacetsForInline(inlineFullCopy, { includeFacets: true });
+  assert.equal(inlineFullCopy.facets.length, 1);
+  assert.equal(inlineFullCopy.facetsOmittedInline, undefined);
+  assert.deepEqual(inlineFullCopy.facetSummary, [
+    { code: 'brand', name: 'Brand', optionCount: 1 },
+  ]);
+});
+
+test('v1.4 F-05: image-downloader URL allowlist, magic-byte detection and JSON/CSV/XLSX target extraction', async () => {
+  assert.equal(assertAllowedImageUrl('https://f.nooncdn.com/p/x.jpg').hostname, 'f.nooncdn.com');
+  assert.equal(assertAllowedImageUrl('https://www.noon.com/uae-en/x.jpg').hostname, 'www.noon.com');
+  for (const bad of [
+    'http://f.nooncdn.com/p/x.jpg',
+    'https://evil.com/p/x.jpg',
+    'file:///C:/x.jpg',
+    'https://nooncdn.com.evil.com/x.jpg',
+    'not a url',
+  ]) {
+    assert.throws(
+      () => assertAllowedImageUrl(bad),
+      (err) => err instanceof NoonToolError && err.code === ERROR_CODES.INVALID_ARGS,
+      bad,
+    );
+  }
+
+  assert.deepEqual(
+    detectImageFormat(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00])),
+    { format: 'jpg', excelExtension: 'jpeg', excelCompatible: true },
+  );
+  assert.deepEqual(
+    detectImageFormat(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+    { format: 'png', excelExtension: 'png', excelCompatible: true },
+  );
+  const webp = Buffer.concat([
+    Buffer.from('RIFF'),
+    Buffer.from([0x20, 0x00, 0x00, 0x00]),
+    Buffer.from('WEBP'),
+    Buffer.from('VP8 '),
+  ]);
+  assert.deepEqual(detectImageFormat(webp), {
+    format: 'webp',
+    excelExtension: null,
+    excelCompatible: false,
+  });
+  const avif = Buffer.concat([
+    Buffer.from([0x00, 0x00, 0x00, 0x20]),
+    Buffer.from('ftyp'),
+    Buffer.from('avif'),
+    Buffer.from('mif1'),
+  ]);
+  assert.deepEqual(detectImageFormat(avif), {
+    format: 'avif',
+    excelExtension: null,
+    excelCompatible: false,
+  });
+  assert.deepEqual(detectImageFormat(Buffer.from('plain-text')), {
+    format: 'bin',
+    excelExtension: null,
+    excelCompatible: false,
+  });
+
+  const dir = await makeTempDir('img-extract-');
+  try {
+    const jsonPath = path.join(dir, 'products.json');
+    await fs.writeFile(
+      jsonPath,
+      JSON.stringify({
+        meta: { command: 'category' },
+        items: [
+          {
+            sku: 'J1',
+            name: 'JSON SSD',
+            brand: 'Samsung',
+            effective_price: 199.5,
+            rating_value: 4.5,
+            rating_count: 20,
+            best_seller_rank: '#5',
+            product_url: 'https://www.noon.com/uae-en/-/J1/p/',
+            image_url: 'https://f.nooncdn.com/j1.jpg',
+          },
+          {
+            sku: 'J2',
+            name: 'Multi Image SSD',
+            images: [
+              'https://f.nooncdn.com/j2-1.jpg',
+              'https://f.nooncdn.com/j2-2.jpg',
+            ],
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const jsonTargets = await extractImageTargets({ inputPath: jsonPath });
+    assert.equal(jsonTargets.length, 2);
+    assert.equal(jsonTargets[0].sku, 'J1');
+    assert.equal(jsonTargets[0].safeFileBase, 'J1');
+    assert.equal(jsonTargets[0].index, 1);
+    assert.equal(jsonTargets[0].imageUrl, 'https://f.nooncdn.com/j1.jpg');
+    assert.equal(jsonTargets[0].metaRow.name, 'JSON SSD');
+    assert.equal(jsonTargets[0].metaRow.brand, 'Samsung');
+    assert.equal(jsonTargets[0].metaRow.effective_price, 199.5);
+    assert.equal(jsonTargets[0].metaRow.best_seller_rank, '#5');
+    const allJsonTargets = await extractImageTargets({ inputPath: jsonPath, allImages: true });
+    assert.equal(allJsonTargets.length, 3);
+    assert.deepEqual(
+      allJsonTargets.filter((t) => t.sku === 'J2').map((t) => t.index),
+      [1, 2],
+    );
+    assert.equal(allJsonTargets[2].imageUrl, 'https://f.nooncdn.com/j2-2.jpg');
+
+    const csvPath = path.join(dir, 'products.csv');
+    await fs.writeFile(
+      csvPath,
+      '\uFEFFsku,name,brand,effective_price,rating_value,rating_count,best_seller_rank,product_url,image_url\nC1,"CSV, SSD",Crucial,120,4.4,15,#8,https://www.noon.com/uae-en/-/C1/p/,https://f.nooncdn.com/c1.png\n',
+      'utf8',
+    );
+    const csvTargets = await extractImageTargets({ inputPath: csvPath });
+    assert.equal(csvTargets.length, 1);
+    assert.equal(csvTargets[0].sku, 'C1');
+    assert.equal(csvTargets[0].metaRow.name, 'CSV, SSD');
+    assert.equal(csvTargets[0].imageUrl, 'https://f.nooncdn.com/c1.png');
+
+    const xlsxPath = path.join(dir, 'products.xlsx');
+    const wb = new ExcelJS.Workbook();
+    const noImageSheet = wb.addWorksheet('NoImages');
+    noImageSheet.addRow(['sku', 'name']);
+    noImageSheet.addRow(['X1', 'No image column']);
+    const imageSheet = wb.addWorksheet('WithImages');
+    imageSheet.addRow([
+      'sku',
+      'name',
+      'brand',
+      'effective_price',
+      'rating_value',
+      'rating_count',
+      'best_seller_rank',
+      'product_url',
+      'imageUrl',
+    ]);
+    imageSheet.addRow([
+      'X2',
+      'XLSX SSD',
+      'WD',
+      250,
+      4.6,
+      33,
+      '#3',
+      'https://www.noon.com/uae-en/-/X2/p/',
+      'https://f.nooncdn.com/x2.webp',
+    ]);
+    await wb.xlsx.writeFile(xlsxPath);
+    const xlsxTargets = await extractImageTargets({ inputPath: xlsxPath });
+    assert.equal(xlsxTargets.length, 1);
+    assert.equal(xlsxTargets[0].sku, 'X2');
+    assert.equal(xlsxTargets[0].metaRow.name, 'XLSX SSD');
+    assert.equal(xlsxTargets[0].metaRow.brand, 'WD');
+    assert.equal(xlsxTargets[0].metaRow.effective_price, 250);
+    assert.equal(xlsxTargets[0].imageUrl, 'https://f.nooncdn.com/x2.webp');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.4 F-06: downloadProductImages downloads/resumes, writes manifest, handles per-image failures and embeds XLSX thumbnails', async () => {
+  const PNG_BYTES = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const JPG_BYTES = Buffer.from(
+    '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABD/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAEDAQE/EB//xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oACAECAQE/EB//xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAE/EB//2Q==',
+    'base64',
+  );
+  assert.equal(detectImageFormat(PNG_BYTES).format, 'png');
+  assert.equal(detectImageFormat(JPG_BYTES).format, 'jpg');
+
+  const dir = await makeTempDir('img-download-');
+  try {
+    const outDir = path.join(dir, 'images');
+    const embedPath = path.join(dir, 'thumbs.xlsx');
+    const items = [
+      {
+        sku: 'P1',
+        name: 'PNG Product',
+        brand: 'Samsung',
+        effective_price: 199,
+        rating_value: 4.5,
+        rating_count: 20,
+        best_seller_rank: '#5',
+        product_url: 'https://www.noon.com/uae-en/-/P1/p/',
+        image_url: 'https://f.nooncdn.com/p1.png',
+      },
+      {
+        sku: 'P2',
+        name: 'JPEG Product',
+        brand: 'WD',
+        effective_price: 249,
+        rating_value: 4.6,
+        rating_count: 30,
+        best_seller_rank: '#3',
+        product_url: 'https://www.noon.com/uae-en/-/P2/p/',
+        image_url: 'https://f.nooncdn.com/p2.jpg',
+      },
+      {
+        sku: 'P3',
+        name: 'Missing Product',
+        image_url: 'https://f.nooncdn.com/p3.jpg',
+      },
+    ];
+    const calls = [];
+    const fetcher = async (url) => {
+      calls.push(url);
+      if (url.includes('p1.png')) {
+        return { buffer: PNG_BYTES, status: 200, contentType: 'image/png', finalUrl: url };
+      }
+      if (url.includes('p2.jpg')) {
+        return { buffer: JPG_BYTES, status: 200, contentType: 'image/jpeg', finalUrl: url };
+      }
+      throw new Error('HTTP 404 Not Found');
+    };
+    const result = await downloadProductImages({
+      items,
+      outDir,
+      intervalMs: 100,
+      embedXlsxPath: embedPath,
+      fetcher,
+    });
+    assert.equal(calls.length, 3);
+    assert.equal(result.totalRequested, 3);
+    assert.equal(result.downloadedCount, 2);
+    assert.equal(result.skippedCount, 0);
+    assert.equal(result.failedCount, 1);
+    assert.equal(result.excelCompatibleCount, 2);
+    assert.equal(result.results.length, 3);
+    assert.equal(result.results.find((r) => r.sku === 'P3').status, 'failed');
+    assert.ok(result.results.find((r) => r.sku === 'P3').error.includes('404'));
+    assert.equal(result.manifestPath, path.join(outDir, 'manifest.json'));
+    assert.equal(result.embedXlsxPath, path.resolve(embedPath));
+    const pngPath = path.join(outDir, 'P1.png');
+    const jpgPath = path.join(outDir, 'P2.jpg');
+    assert.deepEqual(await fs.readFile(pngPath), PNG_BYTES);
+    assert.deepEqual(await fs.readFile(jpgPath), JPG_BYTES);
+    const manifest = JSON.parse(await fs.readFile(result.manifestPath, 'utf8'));
+    assert.equal(manifest.totalRequested, 3);
+    assert.equal(manifest.downloadedCount, 2);
+    assert.equal(manifest.failedCount, 1);
+    assert.equal(manifest.results.length, 3);
+
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(embedPath);
+    assert.deepEqual(wb.worksheets.map((sheet) => sheet.name), ['Products', 'Meta']);
+    assert.ok(wb.media.length >= 2, `expected >=2 embedded images, got ${wb.media.length}`);
+    const sheet = wb.getWorksheet('Products');
+    assert.equal(sheet.getColumn(1).width, 14);
+    assert.equal(sheet.getRow(1).getCell(1).value, 'thumbnail');
+    const headers = sheet.getRow(1).values.slice(1);
+    for (const required of [
+      'thumbnail',
+      'sku',
+      'name',
+      'brand',
+      'effective_price',
+      'rating_value',
+      'rating_count',
+      'best_seller_rank',
+      'product_url',
+      'image_file',
+      'image_format',
+    ]) {
+      assert.ok(headers.includes(required), `missing XLSX column ${required}`);
+    }
+    assert.equal(sheet.rowCount, 3);
+    assert.equal(sheet.getRow(2).getCell(2).value, 'P1');
+    assert.equal(sheet.getRow(2).getCell(11).value, 'png');
+    assert.equal(sheet.getRow(2).height, 65);
+    assert.equal(sheet.getRow(3).getCell(2).value, 'P2');
+    assert.equal(sheet.getRow(3).getCell(11).value, 'jpg');
+    assert.equal(sheet.getRow(3).height, 65);
+    const metaSheet = wb.getWorksheet('Meta');
+    assert.equal(metaSheet.getRow(1).getCell(1).value, 'field');
+    const metaFields = [];
+    for (let r = 2; r <= metaSheet.rowCount; r += 1) {
+      metaFields.push(metaSheet.getRow(r).getCell(1).value);
+    }
+    assert.ok(metaFields.includes('downloadedCount'));
+    assert.ok(metaFields.includes('excelCompatibleCount'));
+
+    let resumeCalls = 0;
+    const resumed = await downloadProductImages({
+      items: items.slice(0, 2),
+      outDir,
+      intervalMs: 100,
+      fetcher: async () => {
+        resumeCalls += 1;
+        throw new Error('resume must not hit network');
+      },
+    });
+    assert.equal(resumeCalls, 0);
+    assert.equal(resumed.downloadedCount, 0);
+    assert.equal(resumed.skippedCount, 2);
+    assert.equal(resumed.failedCount, 0);
+    assert.ok(resumed.results.every((r) => r.status === 'skipped_existing'));
+    assert.deepEqual(await fs.readFile(pngPath), PNG_BYTES);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.4 F-07: downloadProductImages aborts immediately on WAF/CDN 403 with 0 retries and saves partial outputs', async () => {
+  const PNG_BYTES = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64',
+  );
+  const dir = await makeTempDir('img-waf-');
+  try {
+    const outDir = path.join(dir, 'images');
+    const embedPath = path.join(dir, 'partial.xlsx');
+    const items = [
+      { sku: 'W1', name: 'First', image_url: 'https://f.nooncdn.com/w1.png' },
+      { sku: 'W2', name: 'Second', image_url: 'https://f.nooncdn.com/w2.png' },
+      { sku: 'W3', name: 'Third', image_url: 'https://f.nooncdn.com/w3.png' },
+    ];
+    let calls = 0;
+    const fetcher = async () => {
+      calls += 1;
+      if (calls === 1) return { buffer: PNG_BYTES, status: 200, contentType: 'image/png' };
+      throw new NoonToolError(
+        ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+        'Noon CDN blocked image download with HTTP 403.',
+        'Stop immediately (0 retries).',
+        { status: 403 },
+      );
+    };
+    let caught = null;
+    try {
+      await downloadProductImages({
+        items,
+        outDir,
+        intervalMs: 100,
+        embedXlsxPath: embedPath,
+        fetcher,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof NoonToolError);
+    assert.equal(caught.code, ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED);
+    assert.equal(calls, 2, 'WAF must abort immediately with 0 retries and skip remaining targets');
+    assert.equal(caught.details.completedCount, 1);
+    assert.equal(caught.details.remainingCount, 2);
+    assert.equal(caught.details.manifestPath, path.join(outDir, 'manifest.json'));
+    assert.equal(caught.details.embedXlsxPath, path.resolve(embedPath));
+    const manifest = JSON.parse(await fs.readFile(caught.details.manifestPath, 'utf8'));
+    assert.equal(manifest.stoppedByWaf, true);
+    assert.equal(manifest.downloadedCount, 1);
+    assert.equal(manifest.results.length, 1);
+    assert.equal(manifest.results[0].sku, 'W1');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.readFile(embedPath);
+    assert.ok(wb.media.length >= 1);
+    assert.deepEqual(wb.worksheets.map((sheet) => sheet.name), ['Products', 'Meta']);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('v1.4 F-08: docs and skill sync mention v1.4 capabilities, noon images, startPage/exactTitle, facetSummary and caveats', async () => {
+  const documents = [
+    await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8'),
+    await fs.readFile(path.join(REPO_ROOT, 'INSTALL_PROMPT.md'), 'utf8'),
+    await fs.readFile(
+      path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+      'utf8',
+    ),
+    await fs.readFile(
+      path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+      'utf8',
+    ),
+  ];
+  const skill = await fs.readFile(
+    path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const pluginSkill = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  assert.equal(skill, pluginSkill);
+  for (const doc of documents) {
+    for (const required of [
+      '1.4.0',
+      'noon images',
+      'noon_download_images',
+      'startPage',
+      'exactTitle',
+      'facetSummary',
+      'stackable',
+      '--embed-xlsx',
+      '17',
+    ]) {
+      assert.ok(doc.includes(required), `v1.4 doc missing "${required}"`);
+    }
+  }
+  for (const required of [
+    'Skill folders',
+    'Never run `node <skill-dir>/bin/noon.mjs`',
+    'sweepSorts',
+    'inlineLimit: 1',
+    'outPath',
+    'long-tail missing list brand/rating',
+    'seller specs dirty values',
+    '1000/1024',
+    'Generic',
+    'rank_on_page',
+    'bsrCoveragePct',
+    'ratedCoveragePct',
+    'bestPriceWithOffers.stackable: false',
+  ]) {
+    assert.ok(skill.includes(required), `SKILL.md missing "${required}"`);
+  }
+  assert.ok(!documents.some((doc) => doc.includes('127.0.0.1:17897')));
 });

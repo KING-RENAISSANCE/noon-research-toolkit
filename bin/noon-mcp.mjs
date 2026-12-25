@@ -34,10 +34,11 @@ import {
 } from '../src/core/noon-api.mjs';
 import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs';
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
-import { exportDataToFile } from '../src/core/exporters.mjs';
+import { exportDataToFile, trimFacetsForInline } from '../src/core/exporters.mjs';
+import { downloadProductImages } from '../src/core/image-downloader.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.3.0';
+let VERSION = '1.4.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -161,6 +162,10 @@ function metaFor(command, result, args = {}, extra = {}) {
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
     hitsPerPageObserved: result?.hitsPerPageObserved ?? null,
+    bsrCoveragePct: result?.bsrCoveragePct ?? null,
+    ratedCoveragePct: result?.ratedCoveragePct ?? null,
+    startPage: result?.startPage ?? null,
+    endPage: result?.endPage ?? null,
     keepOffers: result?.keepOffers ?? false,
     savedRowCount: result?.savedRowCount ?? null,
     savedAdCount: result?.savedAdCount ?? null,
@@ -258,6 +263,16 @@ async function truncateListResult(result, listKey, args, command = null) {
       listKey,
       jsonEnvelope: true,
     });
+    if (format === 'json' && Array.isArray(result?.facets)) {
+      try {
+        const exportedPath = path.resolve(String(args.outPath));
+        const envelope = JSON.parse(await fs.promises.readFile(exportedPath, 'utf8'));
+        envelope.facets = result.facets;
+        await fs.promises.writeFile(exportedPath, JSON.stringify(envelope, null, 2), 'utf8');
+      } catch {
+        // Best-effort facets preservation in full JSON export.
+      }
+    }
     savedTo = exported.savedTo;
   }
   if (fullList) {
@@ -267,6 +282,7 @@ async function truncateListResult(result, listKey, args, command = null) {
     data.truncated = fullList.length > inlineLimit;
     data[listKey] = fullList.slice(0, inlineLimit);
   }
+  trimFacetsForInline(data, { includeFacets: Boolean(args.includeFacets) });
   if (savedTo) data.savedTo = savedTo;
   return { data, savedTo };
 }
@@ -295,7 +311,10 @@ const server = new McpServer({ name: 'noon-research', version: VERSION });
 
 const catalogShape = {
   site: z.string().optional().describe('Noon site: uae-en, uae-ar, saudi-en, saudi-ar, egypt-en (default uae-en)'),
-  pages: z.coerce.number().int().min(1).max(10).optional().describe('Pages to fetch (1..10, default 1)'),
+  pages: z.coerce.number().int().min(1).max(50).optional().describe('Pages to fetch (search: 1..10, category: 1..50; default 1)'),
+  startPage: z.coerce.number().int().min(1).max(50).optional().describe('1-based starting page for sharded pagination (default 1)'),
+  exactTitle: z.string().optional().describe('Case-insensitive word-boundary title match (supports |-separated terms, e.g. "msata|ngff")'),
+  includeFacets: z.boolean().optional().describe('Include full raw facets array inline (default false; compact facetSummary is always returned)'),
   fulfillment: z.enum(['all', 'rocket', 'express', 'global']).optional().describe('Fulfillment filter (default all)'),
   sort: z.string().optional().describe('Sort: popularity, price_asc, price_desc'),
   sweepSorts: z.boolean().optional().describe('Merge multiple sort slices (default popularity, price_asc, price_desc, new_arrivals) for broader coverage'),
@@ -335,6 +354,8 @@ function catalogOptions(args, extra = {}) {
     top: args.top,
     titleInclude: args.titleInclude,
     titleExclude: args.titleExclude,
+    startPage: args.startPage,
+    exactTitle: args.exactTitle,
     ...extra,
   };
 }
@@ -634,6 +655,49 @@ server.registerTool(
 );
 
 server.registerTool(
+  'noon_download_images',
+  {
+    description:
+      'Proxy-compliant resumable Noon CDN image downloader: reads image URLs from a .json/.csv/.xlsx file or items array, saves SKU-named images plus manifest.json, and optionally embeds JPEG/PNG thumbnails into an ExcelJS XLSX workbook. Does not open Chrome.',
+    inputSchema: {
+      inputPath: z.string().optional().describe('Path to a .json/.csv/.xlsx file containing sku + image_url columns'),
+      items: z.array(z.record(z.string(), z.any())).optional().describe('Inline product objects with sku and image_url/imageUrl/images/image_urls'),
+      outDir: z.string().describe('Output directory for downloaded images and manifest.json'),
+      limit: z.coerce.number().int().min(1).max(1000).optional().describe('Maximum number of image targets to process'),
+      intervalMs: z.coerce.number().int().min(100).max(10000).optional().describe('Delay between downloads in milliseconds (default 300, min 100)'),
+      overwrite: z.boolean().optional().describe('Overwrite existing resumable files instead of skipping them'),
+      allImages: z.boolean().optional().describe('Download all images per product instead of only the primary image'),
+      embedXlsxPath: z.string().optional().describe('Optional .xlsx output path with embedded JPEG/PNG thumbnails'),
+      inlineLimit: catalogShape.inlineLimit,
+    },
+  },
+  async (args) =>
+    toolHandler('images', args, async () => {
+      const result = await downloadProductImages({
+        inputPath: args.inputPath,
+        items: args.items,
+        outDir: args.outDir,
+        limit: args.limit,
+        intervalMs: args.intervalMs,
+        overwrite: Boolean(args.overwrite),
+        allImages: Boolean(args.allImages),
+        embedXlsxPath: args.embedXlsxPath,
+      });
+      const inlineLimit = clampInlineLimit(args.inlineLimit);
+      const fullResults = Array.isArray(result.results) ? result.results : [];
+      const data = {
+        ...result,
+        totalRows: fullResults.length,
+        inlineLimit,
+        previewCount: Math.min(fullResults.length, inlineLimit),
+        truncated: fullResults.length > inlineLimit,
+        results: fullResults.slice(0, inlineLimit),
+      };
+      return { data };
+    }),
+);
+
+server.registerTool(
   'noon_reviews',
   {
     description: 'Fetch product reviews (with server translations) and optional AI review summary for a SKU.',
@@ -724,6 +788,10 @@ server.registerTool(
         keepOffers: catalog.keepOffers,
         multiOfferSkuCount: catalog.multiOfferSkuCount,
         hitsPerPageObserved: catalog.hitsPerPageObserved,
+        bsrCoveragePct: catalog.bsrCoveragePct,
+        ratedCoveragePct: catalog.ratedCoveragePct,
+        startPage: catalog.startPage,
+        endPage: catalog.endPage,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -798,6 +866,10 @@ server.registerTool(
         keepOffers: catalog.keepOffers,
         multiOfferSkuCount: catalog.multiOfferSkuCount,
         hitsPerPageObserved: catalog.hitsPerPageObserved,
+        bsrCoveragePct: catalog.bsrCoveragePct,
+        ratedCoveragePct: catalog.ratedCoveragePct,
+        startPage: catalog.startPage,
+        endPage: catalog.endPage,
       };
       const { data, savedTo } = await truncateListResult(result, 'winners', args, 'new-winners');
       return { data, metaExtra: { savedTo } };
@@ -880,6 +952,10 @@ server.registerTool(
           keepOffers: catalog.keepOffers,
           multiOfferSkuCount: catalog.multiOfferSkuCount,
           hitsPerPageObserved: catalog.hitsPerPageObserved,
+          bsrCoveragePct: catalog.bsrCoveragePct,
+          ratedCoveragePct: catalog.ratedCoveragePct,
+          startPage: catalog.startPage,
+          endPage: catalog.endPage,
           rankBy: catalog.rankBy,
           top: catalog.top,
           organicRawCount: catalog.organicRawCount,

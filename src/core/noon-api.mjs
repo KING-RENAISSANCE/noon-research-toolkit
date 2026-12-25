@@ -801,6 +801,37 @@ export function compileTitleRegex(pattern, flagName = 'title regex') {
   }
 }
 
+function escapeRegexLiteral(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function buildExactTitleRegex(term) {
+  const raw = String(term ?? '').trim();
+  if (!raw) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      'Exact title term must not be empty.',
+      'Pass one or more |-separated terms, e.g. --exact-title "msata|ngff".',
+    );
+  }
+  const segments = raw
+    .split('|')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => escapeRegexLiteral(part).replace(/\s+/g, '\\s+'));
+  if (!segments.length) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid --exact-title value "${term}".`,
+      'Pass one or more |-separated terms, e.g. --exact-title "msata|ngff".',
+    );
+  }
+  const combined = segments
+    .map((segment) => `(?:^|[^a-z0-9])(?:${segment})(?:$|[^a-z0-9])`)
+    .join('|');
+  return new RegExp(combined, 'i');
+}
+
 async function collectCatalog(session, options, isSearch) {
   let siteConfig;
   let targetKey;
@@ -820,23 +851,40 @@ async function collectCatalog(session, options, isSearch) {
     siteConfig = resolveSite(siteKey);
     targetKey = normalized.slug;
   }
+  const maxPagesAllowed = isSearch ? 10 : 50;
   const pages = Number(options.pages ?? 1);
-  if (!Number.isInteger(pages) || pages < 1 || pages > 10) {
+  if (!Number.isInteger(pages) || pages < 1 || pages > maxPagesAllowed) {
     throw new NoonToolError(
       ERROR_CODES.INVALID_ARGS,
-      `Invalid --pages value ${options.pages}. Must be an integer between 1 and 10.`,
+      `Invalid --pages value ${options.pages}. Must be an integer between 1 and ${maxPagesAllowed} (${isSearch ? 'search max 10' : 'category max 50'}).`,
+      isSearch
+        ? 'Search supports --pages 1..10. Use --sweep-sorts or narrower keyword filters for broader coverage.'
+        : 'Category supports --pages 1..50. Use --start-page to shard deeper pagination.',
+    );
+  }
+  const startPage = Number(options.startPage ?? 1);
+  if (!Number.isInteger(startPage) || startPage < 1 || startPage > maxPagesAllowed) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid --start-page value ${options.startPage}. Must be an integer between 1 and ${maxPagesAllowed} (${isSearch ? 'search max 10' : 'category max 50'}).`,
+      isSearch
+        ? 'Search supports --start-page 1..10.'
+        : 'Category supports --start-page 1..50.',
     );
   }
   const hasTitleInclude =
     options.titleInclude !== undefined && options.titleInclude !== null && options.titleInclude !== '';
   const hasTitleExclude =
     options.titleExclude !== undefined && options.titleExclude !== null && options.titleExclude !== '';
+  const hasExactTitle =
+    options.exactTitle !== undefined && options.exactTitle !== null && options.exactTitle !== '';
   const titleIncludeRe = hasTitleInclude
     ? compileTitleRegex(options.titleInclude, '--title-include')
     : null;
   const titleExcludeRe = hasTitleExclude
     ? compileTitleRegex(options.titleExclude, '--title-exclude')
     : null;
+  const exactTitleRe = hasExactTitle ? buildExactTitleRegex(options.exactTitle) : null;
   const rankBy = options.rankBy;
   const top = options.top;
   // Validate local ranking/top options before any network fetch.
@@ -864,6 +912,7 @@ async function collectCatalog(session, options, isSearch) {
   const hitsPerPageObserved = [];
   let firstPageHitCount = 0;
   let pagesFetched = 0;
+  let maxPageFetched = 0;
   const perSliceStats = [];
   const matchedSortsBySku = new Map();
   const skuKeyOf = (item) => item?.sku || item?.catalog_sku || item?.offer_code || productKey(item) || '';
@@ -874,7 +923,7 @@ async function collectCatalog(session, options, isSearch) {
     let slicePagesFetched = 0;
     let sliceRawRows = 0;
     const sliceOrganicSkus = new Set();
-    for (let page = 1; page <= pages; page += 1) {
+    for (let page = startPage; page < startPage + pages && page <= maxPagesAllowed; page += 1) {
       if (sliceNbPages !== null && page > sliceNbPages) break;
       const url = buildCatalogApiUrl({
         site: siteConfig.site,
@@ -897,6 +946,7 @@ async function collectCatalog(session, options, isSearch) {
       });
       const payload = response.data || {};
       pagesFetched += 1;
+      if (page > maxPageFetched) maxPageFetched = page;
       slicePagesFetched += 1;
       const hits = extractHits(payload);
       hitsPerPageObserved.push(hits.length);
@@ -997,17 +1047,18 @@ async function collectCatalog(session, options, isSearch) {
     multiOfferSkuCount = coverage.multiOfferSkuCount;
   }
   const preFilterCount = items.length;
-  if (titleIncludeRe || titleExcludeRe) {
+  if (titleIncludeRe || titleExcludeRe || exactTitleRe) {
     items = items.filter((item) => {
       const title = item.name || '';
       if (titleIncludeRe && !titleIncludeRe.test(title)) return false;
       if (titleExcludeRe && titleExcludeRe.test(title)) return false;
+      if (exactTitleRe && !exactTitleRe.test(title)) return false;
       return true;
     });
   }
   const filteredOutCount = preFilterCount - items.length;
   const titleMatchSharePct =
-    (titleIncludeRe || titleExcludeRe) && preFilterCount > 0
+    (titleIncludeRe || titleExcludeRe || exactTitleRe) && preFilterCount > 0
       ? Math.round((items.length / preFilterCount) * 10000) / 100
       : null;
   if (
@@ -1018,6 +1069,22 @@ async function collectCatalog(session, options, isSearch) {
   }
   const uniqueSkuCount = new Set(items.map((item) => item.sku || item.offer_code).filter(Boolean)).size;
   const sharedPoolStats = annotateSharedReviewPools(items);
+  const withBsr = items.filter(
+    (item) =>
+      item.bsr_numeric !== null &&
+      item.bsr_numeric !== undefined &&
+      Number.isFinite(Number(item.bsr_numeric)),
+  ).length;
+  const withRating = items.filter(
+    (item) =>
+      item.rating_value !== null &&
+      item.rating_value !== undefined &&
+      Number.isFinite(Number(item.rating_value)),
+  ).length;
+  const bsrCoveragePct =
+    items.length > 0 ? Math.round((withBsr / items.length) * 10000) / 100 : 0;
+  const ratedCoveragePct =
+    items.length > 0 ? Math.round((withRating / items.length) * 10000) / 100 : 0;
   const coveragePct =
     nbHits !== null && nbHits > 0
       ? Math.min(100, Math.round((organicUniqueBeforeFilter / nbHits) * 10000) / 100)
@@ -1025,7 +1092,7 @@ async function collectCatalog(session, options, isSearch) {
   const cappedByPages = Boolean(
     nbHits !== null &&
       organicUniqueBeforeFilter < nbHits &&
-      pagesFetched >= (nbPages || 10),
+      pagesFetched >= (nbPages || maxPagesAllowed),
   );
   let coverageNote = null;
   if (pagesCapped || cappedByPages) {
@@ -1066,6 +1133,11 @@ async function collectCatalog(session, options, isSearch) {
     keepOffers: shouldKeepOffers,
     multiOfferSkuCount,
     hitsPerPageObserved,
+    startPage,
+    endPage: maxPageFetched || startPage,
+    maxPagesAllowed,
+    bsrCoveragePct,
+    ratedCoveragePct,
     rankBy: rankBy ?? null,
     top: top ?? null,
     fulfillment: options.fulfillment ?? 'all',
@@ -1085,6 +1157,8 @@ async function collectCatalog(session, options, isSearch) {
       partner: options.partner || null,
       titleInclude: options.titleInclude || null,
       titleExclude: options.titleExclude || null,
+      exactTitle: options.exactTitle || null,
+      startPage,
       rankBy: rankBy ?? null,
       top: top ?? null,
     },
@@ -1559,6 +1633,8 @@ export function parseConditionalCouponOffer(discountTags, effectivePrice) {
         capAmount,
         conditional: true,
         source: 'v3_discount_tags_estimated',
+        stackable: false,
+        couponRule: 'best_single_coupon_only',
       };
       break;
     }
@@ -1613,6 +1689,43 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
     primaryPair && isPlainObject(primaryPair.raw) && Object.keys(primaryPair.raw).length
       ? primaryPair.raw
       : p;
+  const primaryNudges = Array.isArray(primaryOfferRaw.nudges)
+    ? primaryOfferRaw.nudges
+    : Array.isArray(primaryOffer.nudges)
+      ? primaryOffer.nudges
+      : [];
+  const nudgeSource = { ...primaryOfferRaw, nudges: primaryNudges };
+  const lowStockNudge = extractLowStockNudge(nudgeSource);
+  const lowStockNudgeValue = extractLowStockNudgeValue(nudgeSource, lowStockNudge);
+  const isSellingFast = isSellingFastHit(nudgeSource);
+  const lowestPriceWindow = extractLowestPriceWindow(nudgeSource);
+  const nudgesStructured = normalizeStructuredNudges(nudgeSource);
+  let bsrInfo = { best_seller_rank: null, bsr_numeric: null, bsr_category: null };
+  const exploreCta = isPlainObject(p.best_seller?.best_seller_explore_cta)
+    ? p.best_seller.best_seller_explore_cta
+    : null;
+  if (exploreCta) {
+    const ctaTitle = stripHtml(exploreCta.title ?? exploreCta.text ?? null);
+    const rankRaw = exploreCta.rank ?? exploreCta.best_seller_rank ?? null;
+    const categoryRaw =
+      exploreCta.category_code ??
+      exploreCta.categoryCode ??
+      exploreCta.bsr_category ??
+      null;
+    bsrInfo = parseBsrInfo({
+      best_seller_rank: rankRaw,
+      bsr_category: categoryRaw,
+      nudges: ctaTitle ? [{ text: ctaTitle }] : [],
+    });
+  }
+  if (bsrInfo.best_seller_rank === null && bsrInfo.bsr_numeric === null) {
+    const nudgeBsr = parseBsrInfo({ nudges: primaryNudges });
+    bsrInfo = {
+      best_seller_rank: nudgeBsr.best_seller_rank,
+      bsr_numeric: nudgeBsr.bsr_numeric,
+      bsr_category: bsrInfo.bsr_category ?? nudgeBsr.bsr_category,
+    };
+  }
   const offerPrices = allOffers
     .map((offer) => offer.effective_price)
     .filter((value) => value !== null && value !== undefined && Number.isFinite(Number(value)))
@@ -1757,6 +1870,14 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl } = {
     groups: Array.isArray(p.groups) ? p.groups : [],
     fbtOffers: extractApiFbtOffers(p),
     bestSeller: p.best_seller ?? null,
+    bestSellerRank: bsrInfo.best_seller_rank,
+    bsrNumeric: bsrInfo.bsr_numeric,
+    bsrCategory: bsrInfo.bsr_category,
+    lowStockNudge,
+    lowStockNudgeValue,
+    isSellingFast,
+    lowestPriceWindow,
+    nudgesStructured,
     aiOverview: p.ai_overview ?? null,
     earliestReviewDate: null,
     carousels: emptyCarousels(),
@@ -1930,6 +2051,8 @@ export async function fetchPdp(
       note: bestPriceDom.note ?? null,
       conditional: true,
       source: 'pdp_dom_best_price_v2',
+      stackable: false,
+      couponRule: 'best_single_coupon_only',
     };
   }
 
@@ -1984,6 +2107,14 @@ export async function fetchPdp(
     groups: [],
     fbtOffers: [],
     bestSeller: null,
+    bestSellerRank: null,
+    bsrNumeric: null,
+    bsrCategory: null,
+    lowStockNudge: null,
+    lowStockNudgeValue: null,
+    isSellingFast: false,
+    lowestPriceWindow: null,
+    nudgesStructured: null,
     aiOverview: null,
     earliestReviewDate,
     carousels,
@@ -2210,11 +2341,36 @@ function flattenPdpForBatch(pdp, siteConfig) {
     best_price_conditional: bestPriceWithOffers
       ? Boolean(bestPriceWithOffers.conditional ?? true)
       : null,
+    best_price_stackable: bestPriceWithOffers
+      ? Boolean(bestPriceWithOffers.stackable ?? false)
+      : null,
     all_coupon_codes: allCouponCodes.length ? allCouponCodes.join('; ') : null,
     earliest_review_date: pdp.earliestReviewDate ?? null,
     spec_count: Object.keys(specifications).length,
     specifications_json: JSON.stringify(specifications),
     pdp_url: pdp.pdpUrl || pdp.url || null,
+    best_seller_rank: pdp.bestSellerRank ?? null,
+    bsr_numeric: pdp.bsrNumeric ?? null,
+    bsr_category: pdp.bsrCategory ?? null,
+    image_url: Array.isArray(pdp.images) && pdp.images.length ? pdp.images[0] : null,
+    image_count: Array.isArray(pdp.images) ? pdp.images.length : 0,
+    image_urls:
+      Array.isArray(pdp.images) && pdp.images.length ? pdp.images.join('; ') : null,
+    description: pdp.description ?? null,
+    feature_bullets:
+      Array.isArray(pdp.featureBullets) && pdp.featureBullets.length
+        ? pdp.featureBullets.join(' | ')
+        : null,
+    ai_overview:
+      pdp.aiOverview === null || pdp.aiOverview === undefined
+        ? null
+        : typeof pdp.aiOverview === 'string'
+          ? pdp.aiOverview
+          : JSON.stringify(pdp.aiOverview),
+    low_stock_nudge_value: pdp.lowStockNudgeValue ?? null,
+    is_selling_fast: Boolean(pdp.isSellingFast),
+    lowest_price_window: pdp.lowestPriceWindow ?? null,
+    nudges_structured: Array.isArray(pdp.nudgesStructured) ? pdp.nudgesStructured : null,
   };
   const specRows = Object.entries(specifications).map(([specName, specValue]) => ({
     sku,

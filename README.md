@@ -1,6 +1,6 @@
 # Noon 多站电商调研工具包（CLI + MCP + Skill + SQLite）
 
-Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.3.0**，新增 MCP 持久会话 Chrome 重启自动重连、PDP 条件性券后价 `discountTags` / `bestPriceWithOffers` / `paymentOffers`、`low_stock_nudge_value` / `lowest_price_window` / `nudges_structured`、`--keep-offers` 多报价透明化、`--rank-by` / `--top` 本地排序、`snapshot diff` 可比性守卫与 `--replace-today`；并修正 `best_price` 与 `stock` 语义）。一套 `src/core/` 引擎同时驱动：
+Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.4.0**，新增 PDP `--batch` 全字段对齐、类目 `--pages 1..50` + `--start-page` 深翻页、`--exact-title` 词边界过滤、MCP `facetSummary` 内联精简、`bestPriceWithOffers.stackable: false`、`bsrCoveragePct` / `ratedCoveragePct` 覆盖率元信息，以及遵循代理的 Noon CDN 图片下载器 `noon images` / `noon_download_images`（可选 `--embed-xlsx` 缩略图工作簿）；并保留 v1.3.0 的 MCP 自动重连、券后价、多报价与快照可比性能力）。一套 `src/core/` 引擎同时驱动：
 
 - **`noon` CLI**：统一 JSON 响应信封，支持 JSON / UTF-8 BOM CSV / ExcelJS XLSX 导出与大结果落盘。
 - **`noon-mcp` 薄层 stdio MCP Server**：基于官方 `@modelcontextprotocol/sdk` + `zod`，`stdout` 100% 纯净用于 JSON-RPC 帧通信。
@@ -13,6 +13,15 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 > - 内置专用隔离 Chrome（配置目录 `<NOON_HOME>/chrome-profile`，端口 **`9333`**），绝不读取或触碰用户主 Chrome 的 `Cookies` / `Login Data`。
 > - 所有落盘/日志/SQLite 元数据均经 `src/sanitize.mjs` 内存级脱敏。
 > - `src/core/*` 与 `src/cdp-client.mjs` 严禁 `console.log()`，保证 MCP `stdout` 零污染。
+
+## v1.4.0 新能力（PDP 字段对齐 / 类目深翻页 / MCP facet 精简 / CDN 图片下载器）
+
+- **PDP `--batch` / `noon_pdp_batch` 全字段对齐**：批量 PDP 行在保持原有列不变的基础上新增 `best_seller_rank` / `bsr_numeric` / `bsr_category`（优先解析 `best_seller.best_seller_explore_cta` 的 `rank` / `category_code` / 标题，回退 nudge）、`image_url` / `image_count` / `image_urls`、`description`、`feature_bullets`、`ai_overview`（对象自动 JSON 字符串化）、`low_stock_nudge_value`、`is_selling_fast`、`lowest_price_window`、`nudges_structured`、`best_price_stackable`；`normalizePdpApiResponse` 同步暴露 `bestSellerRank` / `bsrNumeric` / `bsrCategory` / `lowStockNudge` / `lowStockNudgeValue` / `isSellingFast` / `lowestPriceWindow` / `nudgesStructured`。
+- **类目分页 `pages: 1..50` + `startPage` + 精确标题过滤**：类目支持 `--pages 1..50`（CLI/MCP 都是），搜索仍严格限制 `1..10`；`--start-page <n>` / `startPage` 用于分片深翻页并返回 `startPage` / `endPage` / `maxPagesAllowed`；`--exact-title "msata|ngff"` / `exactTitle` 采用大小写不敏感词边界匹配（`M.2`、`2.5"` 等正则元字符已转义），过滤结果计入 `filteredOutCount` / `titleMatchSharePct`；目录结果与 CLI/MCP `meta` 增加 `bsrCoveragePct`、`ratedCoveragePct`。
+- **MCP 内联 payload 精简**：列表型 MCP 返回默认删除原始 `facets`，改为紧凑 `facetSummary: [{ code, name, optionCount }]` 并标记 `facetsOmittedInline: true`；仅当显式传 `includeFacets: true` 时才内联完整 `facets`。`outPath` 完整 JSON 导出仍保留完整原始 `facets`，不会被裁剪。
+- **单券不可叠加语义**：`parseConditionalCouponOffer`、v3 PDP 归一化与 SSR `bestPriceWithOffers` 均补充 `stackable: false` 与 `couponRule: "best_single_coupon_only"`（只估算最优单券，禁止多券叠加），批量 PDP 行新增 `best_price_stackable`。
+- **遵循代理的 Noon CDN 图片下载器（`noon images` / 第 17 个 MCP 工具 `noon_download_images`）**：仅允许 `https://*.nooncdn.com` 与 `https://*.noon.com`（严格 hosts 白名单，拒绝 http/非 Noon 域/file，防 SSRF）；沿用 `--proxy` 或环境代理，绝不传 `--noproxy` / `--no-proxy-server`。请求头 `Accept: image/jpeg,image/png,*/*;q=0.8` 故意不含 AVIF/WebP，确保 `f.nooncdn.com` 返回 Excel 可嵌入的 JPEG/PNG。支持 `.json` 信封 / `.csv` / `.xlsx` / 内联 `items`，按 SKU 落盘 `<sku>.<ext>`，默认跳过已存在非空文件实现断点续跑（`--overwrite` 覆盖），校验 magic bytes（jpg/png/webp/avif），生成 `manifest.json`；遇 HTTP 403/429 立即 `WAF_OR_CAPTCHA_BLOCKED`（**0 重试**）并保存部分 manifest 与可选部分工作簿。`--embed-xlsx` / `embedXlsxPath` 生成带缩略图的 `Products`（thumbnail 列宽 14、含图行高 65）与 `Meta` 工作表；该命令不启动 Chrome / `NoonSession`。
+- **四个真实世界数据 caveat**：① 长尾列表常缺 `brand` / `rating_value` / `rating_count`（**long-tail missing list brand/rating**），需用 `pdp_batch` 补全，不要把空值当无品牌/零评分；② 卖家手填 specs 可能存在脏值及 `1000/1024` 换算口径问题（**seller specs dirty values & 1000/1024**），请结合标题/描述校验；③ `brand_code: "generic"`（`Generic`）可能掩盖小品牌（**`Generic` hiding small brands**），需查看 `description` / 规格 / 图片；④ BSR 仅头部 SKU 可见且受排序切片影响（**BSR head-only & `sweepSorts` `rank_on_page`**），请结合 `page`、`rank_on_page`、`matched_sorts` 与 `bsrCoveragePct` / `ratedCoveragePct` 判断覆盖率。
 
 ## v1.3.0 新能力与语义修正（务必先读）
 
@@ -54,7 +63,7 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
    - `git clone https://github.com/KING-RENAISSANCE/noon-research-toolkit.git` 到合适目录（如 `~/noon-research-toolkit`）并进入目录（若目录已存在则 `git pull` 更新到最新）。
    - 执行 `npm install`（沿用本机现有网络环境，无需额外配置代理）。
    - 执行 `npm test`，确认全部离线单元测试通过（0 fail）。
-   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON。
+   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON 且包含 `noon images`、`--start-page`、`--exact-title`（v1.4.0，MCP 共 17 个工具）。
 
 3. **仅针对本机实际已安装的 Agent 客户端接入 Skill / MCP（未安装的客户端一律跳过，严禁为不存在的软件创建配置目录！）**
    - **先探测**：只检查以下目录是否已存在，不存在则跳过并说明“未安装，已跳过”：
@@ -86,6 +95,7 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
        3. **阿联酋 / 沙特 / 埃及三站跨国对比**（类目或关键词均可）
        4. **扒竞品评论与差评痛点（VOC）**（强调：直接贴 SKU 或商品链接，自带阿语→英语翻译 + AI 摘要）
        5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离；同日重复采集可用 `snapshot save --replace-today`，`snapshot diff` 会提示 `comparable` / `comparabilityWarnings`）
+     - 另可提示：如需批量下载商品图片并生成带缩略图 Excel，可直接说「用 noon-research 下载这些商品的图片并生成缩略图表格」（`noon images` / `noon_download_images` + `--embed-xlsx`，不需要启动 Chrome；类目翻页支持 `pages: 1..50` 与 `startPage`，精确标题用 `exactTitle`，MCP 内联 facet 用 `facetSummary`，券后价 `stackable: false`）。
      - 最后用 3 句防呆提示收尾：① 提问时带上「用 noon-research」或直接贴 Noon 链接最稳；② 专用 Chrome 窗口（独立于主浏览器）如果不小心关了，直接让你「启动 noon 专用浏览器」即可；③ 以后想更新工具，直接让你去仓库目录 `git pull` 并跑 `npm test`。
 ````
 
@@ -168,6 +178,7 @@ noon categories --site uae-en --query storage
 
 # 类目列表采集（默认 fulfillment=all 不限渠道；支持多页与去广告去重）
 noon category data-storage --site uae-en --pages 2 --exclude-ads --dedupe --format xlsx --out exports/storage-uae.xlsx
+noon category data-storage --site uae-en --pages 2 --start-page 11 --exact-title "msata|ngff" --out exports/storage-deep.json
 noon search ssd --site uae-en --pages 2 --keep-offers --rank-by rating_count --top 20
 
 # 三站对比（自动切换站点上下文与币种 AED / SAR / EGP）
@@ -188,6 +199,7 @@ noon pdp N70139107V --site uae-en --ssr --no-carousels
 noon pdp --batch exports/skus.txt --site uae-en --out exports/pdp-batch.xlsx
 noon pdp --batch exports/skus.csv --checkpoint exports/pdp.checkpoint.jsonl --out exports/pdp-batch.json
 noon pdp N70139107V --site uae-en --out exports/pdp.json
+noon images exports/products.json --out-dir exports/images --embed-xlsx exports/thumbs.xlsx
 noon reviews N70139107V --site uae-en --verified --ratings 1,2,3 --with-ai-summary
 
 # 类目/关键词格局与新品黑马（支持 --query / --keyword / 搜索 URL）
@@ -226,7 +238,7 @@ noon snapshot diff --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 
 ### 广告占比与搜索 10 页上限
 - Noon 搜索结果广告位占比可能很高（实测常见 ~35%+）；采集结果提供 `adCount`、`adSharePct`、`organicRawCount = rawRowCount - adCount`，汇总时请优先看自然位 `organicUniqueSkuCount` 与 `organicRawCount`。
-- 搜索最多只能翻 1..10 页（`--pages 1..10`）。当响应 `nbHits > nbPages × effectivePerPage` 时（`effectivePerPage` 依次取 `hitsPerPage`、第一页命中数、50），`pagesCapped: true` 表示结果被页数上限截断，不能把 `nbHits` 当作已抓全量。
+- 搜索最多只能翻 1..10 页（`--pages 1..10`）；v1.4.0 起类目支持 `--pages 1..50` 并用 `--start-page` / `startPage` 分片深翻页。当响应 `nbHits > nbPages × effectivePerPage` 时（`effectivePerPage` 依次取 `hitsPerPage`、第一页命中数、50），`pagesCapped: true` 表示结果被页数上限截断，不能把 `nbHits` 当作已抓全量。
 
 ### `suggest` 短词根行为与自动回退
 - Noon 联想词偏向短前缀/词根；多词长短语（如 `"SATA Solid State Drive"`）经常返回 0 条。此时返回 `hint` 并自动进行**最多 2 个有界候选**的顺序回退（3+ 词依次尝试前两个词、首词；2 词尝试首词），命中即停，结果写入 `fallbackQuery` / `fallbackCount` / `fallbackSuggestions`，原始 `suggestions` 仍为 `[]`。
@@ -294,7 +306,7 @@ v1.3.0 起 `snapshot diff` 额外输出 `comparable` 与 `comparabilityWarnings`
 
 ## MCP Server 接入
 
-`noon-mcp` 是薄层 stdio MCP Server，提供 16 个 `noon_*` 工具（含 v1.2 新增 `noon_pdp_batch`），复用常驻工作 Tab、FIFO 互斥锁与 v1.3.0 自动重连（Chrome 重启后自动重连一次，持续断连返回 `CHROME_NOT_READY`，WAF 0 重试）；`noon_browser_status` / `noon_doctor` 返回 `mcpSession` 连接状态。列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`、`sweepSorts` / `sorts`、`keepOffers`、`rankBy`、`top`；`noon_suggest` 支持 `fallback`；`noon_pdp` 支持 `mode` / `withCarousels`；`noon_pdp_batch` 支持 `skus` / `inputPath` / `checkpointPath` / `resume` 与 4 表 XLSX 导出；`noon_snapshot_save` 支持 `replaceSameDay`；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封（批量 PDP 为 `{ meta, rows }`），XLSX 自动带 `Meta` 表。
+`noon-mcp` 是薄层 stdio MCP Server，提供 **17 个** `noon_*` 工具（含 v1.2 新增 `noon_pdp_batch` 与 v1.4.0 新增第 17 个 `noon_download_images`），复用常驻工作 Tab、FIFO 互斥锁与 v1.3.0 自动重连（Chrome 重启后自动重连一次，持续断连返回 `CHROME_NOT_READY`，WAF 0 重试）；`noon_browser_status` / `noon_doctor` 返回 `mcpSession` 连接状态。列表型工具支持 `inlineLimit`（默认 20，最大 50）与 `outPath` 完整落盘；内联响应默认用 `facetSummary` 替代原始 `facets` 并标记 `facetsOmittedInline: true`（`includeFacets: true` 可内联完整 facets，`outPath` 导出保留完整 facets）；`stdout` 零杂音。`noon_market_summary` / `noon_new_winners` / `noon_snapshot_save|list|diff` 支持 `query` / `keyword` 与搜索 URL；目录/搜索类工具支持 `titleInclude` / `titleExclude`、`exactTitle`、`startPage`、`sweepSorts` / `sorts`、`keepOffers`、`rankBy`、`top`；`noon_suggest` 支持 `fallback`；`noon_pdp` 支持 `mode` / `withCarousels`；`noon_pdp_batch` 支持 `skus` / `inputPath` / `checkpointPath` / `resume` 与 4 表 XLSX 导出及全字段对齐；`noon_download_images` 支持 `inputPath` / `items` / `outDir` / `limit` / `intervalMs` / `overwrite` / `allImages` / `embedXlsxPath`（纯 HTTP 下载，不占用 Chrome）；`noon_snapshot_save` 支持 `replaceSameDay`；`outPath` 导出的 JSON 固定为 `{ meta, items }` / `{ meta, data }` 信封（批量 PDP 为 `{ meta, rows }`），XLSX 自动带 `Meta` 表。
 
 可直接复制的配置见 [`examples/mcp_config.json`](examples/mcp_config.json)，适用于 Claude Desktop / Cursor / Codex / Antigravity：
 
@@ -313,10 +325,11 @@ v1.3.0 起 `snapshot diff` 额外输出 `comparable` 与 `comparabilityWarnings`
 
 > **客户端接入提示（WorkBuddy / Cursor / Claude Desktop 等）**：
 > - 手工编辑 `mcp.json` / `mcp_config.json` 后通常需要**完全重启客户端**才会重新加载。
-> - **WorkBuddy** 用户重启后，打开主界面 **「MCP 服务管理」→「我的 MCP」**，在 `noon-research` 条目下点击 **「信任」** 完成首次授权即可启用全部 16 个工具。
+> - **WorkBuddy** 用户重启后，打开主界面 **「MCP 服务管理」→「我的 MCP」**，在 `noon-research` 条目下点击 **「信任」** 完成首次授权即可启用全部 17 个工具。
 
 ## Skill 与 Antigravity Plugin
 
+- **Skill 文件夹只包含 `SKILL.md`，不包含 `bin/noon.mjs`**：不要到 skill 文件夹里寻找或执行 `node <skill-dir>/bin/noon.mjs`；请使用已 `npm link` 的全局 `noon` 命令，或直接调用已挂载的 17 个 `noon_*` MCP 工具。
 - 跨 Agent Skill：`.agents/skills/noon-research/SKILL.md`（适用于 Antigravity、Claude Code、Codex、Cursor 等）。
 - Antigravity Plugin 目录：`plugin/noon-research/`
   - `plugin.json`（仅官方字段：`name` / `displayName` / `version` / `description` / `suggestedPrompts`）
@@ -327,8 +340,8 @@ v1.3.0 起 `snapshot diff` 额外输出 `comparable` 与 `comparabilityWarnings`
 ## 测试与校验
 
 ```powershell
-node --check bin/noon.mjs bin/noon-mcp.mjs src/cdp-client.mjs src/core/errors.mjs src/core/site-registry.mjs src/core/browser-manager.mjs src/core/noon-session.mjs src/core/noon-api.mjs src/core/analytics.mjs src/core/snapshot-store.mjs src/core/exporters.mjs
-npm test            # 一期 tests/offline.test.mjs + 二期/v1.1/v1.2/v1.3 tests/toolkit.test.mjs（全部离线，0 fail）
+node --check bin/noon.mjs bin/noon-mcp.mjs src/cdp-client.mjs src/core/errors.mjs src/core/site-registry.mjs src/core/browser-manager.mjs src/core/noon-session.mjs src/core/noon-api.mjs src/core/analytics.mjs src/core/snapshot-store.mjs src/core/exporters.mjs src/core/image-downloader.mjs
+npm test            # 一期 tests/offline.test.mjs + 二期/v1.1/v1.2/v1.3/v1.4 tests/toolkit.test.mjs（全部离线，0 fail）
 npm run test:phase1
 npm run test:toolkit
 ```
@@ -346,8 +359,8 @@ npm run export      # 一期样本导出
 ## 目录结构
 
 ```text
-bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.3 排序/多报价/快照可比性/导出信封）
-bin/noon-mcp.mjs             stdio MCP Server（16 个 noon_* 工具）
+bin/noon.mjs                 CLI 入口（统一 JSON 信封，v1.4 分页/精确标题/图片下载/导出信封）
+bin/noon-mcp.mjs             stdio MCP Server（17 个 noon_* 工具）
 src/cdp-client.mjs           回环 CDP 客户端（close 监听/健康检查，stderr 日志，零 console.log）
 src/core/errors.mjs          错误码与统一信封
 src/core/site-registry.mjs   五站点注册表与类目/关键词/搜索 URL/SKU 统一解析
@@ -357,9 +370,10 @@ src/core/noon-api.mjs        类目/搜索/联想/详情（含券后价）/评�
 src/core/analytics.mjs       去广告去重、多报价透明化、本地排序、品牌归一、市场格局、新品黑马
 src/core/snapshot-store.mjs  node:sqlite WAL 时序快照库
 src/core/exporters.mjs       JSON 信封 / UTF-8 BOM CSV / XLSX（自动 Meta 表）
+src/core/image-downloader.mjs 遵循代理的 Noon CDN 图片下载器（断点续跑 + 可选缩略图 XLSX）
 .agents/skills/noon-research/SKILL.md
 plugin/noon-research/*
 examples/mcp_config.json
 tests/offline.test.mjs       一期 20 项离线测试
-tests/toolkit.test.mjs       二期 + v1.1 + v1.2 + v1.3 全套离线单元测试
+tests/toolkit.test.mjs       二期 + v1.1 + v1.2 + v1.3 + v1.4 全套离线单元测试
 ```

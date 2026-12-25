@@ -9,6 +9,20 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+export function trimFacetsForInline(data, { includeFacets = false } = {}) {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.facets)) return data;
+  data.facetSummary = data.facets.map((f) => ({
+    code: f?.code ?? null,
+    name: f?.name ?? null,
+    optionCount: Array.isArray(f?.data) ? f.data.length : 0,
+  }));
+  if (!includeFacets) {
+    data.facetsOmittedInline = true;
+    delete data.facets;
+  }
+  return data;
+}
+
 function normalizeRows(rows) {
   if (Array.isArray(rows)) return rows;
   if (isPlainObject(rows)) {

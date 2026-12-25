@@ -33,9 +33,10 @@ import {
 import { computeMarketSummary, findNewWinners } from '../src/core/analytics.mjs';
 import { SnapshotStore, defaultDbPath } from '../src/core/snapshot-store.mjs';
 import { exportDataToFile } from '../src/core/exporters.mjs';
+import { downloadProductImages } from '../src/core/image-downloader.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.3.0';
+let packageVersion = '1.4.0';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -48,10 +49,10 @@ Usage:
   noon browser start|status|stop [--cdp-port 9333] [--chrome-path <path>]
   noon doctor [--site uae-en]
   noon categories [--site uae-en] [--query <keyword>]
-  noon category <slug-or-url> [--site uae-en] [--pages 1..10] [--fulfillment all|rocket|express|global]
+  noon category <slug-or-url> [--site uae-en] [--pages 1..50] [--start-page <n>] [--fulfillment all|rocket|express|global]
        [--sort popularity|price_asc|price_desc] [--new-arrivals 7_days|30_days|60_days]
        [--price-drop 7_days|30_days|365_days] [--brand <b>] [--partner <p>]
-       [--title-include <regex>] [--title-exclude <regex>]
+       [--title-include <regex>] [--title-exclude <regex>] [--exact-title <terms>]
        [--sweep-sorts] [--sorts popularity,price_asc,price_desc,new_arrivals]
        [--exclude-ads] [--dedupe] [--keep-offers]
        [--rank-by rating_count|rating_value|bsr|effective_price_asc|effective_price_desc|discount_pct] [--top <n>]
@@ -62,13 +63,15 @@ Usage:
        [--with-carousels] [--format json|csv|xlsx] [--out <file>]
   noon pdp --batch <file> [--skus s1,s2] [--checkpoint <jsonl>] [--no-resume] [--out <file>]
        [--site uae-en] [--mode api|ssr|auto] [--format json|csv|xlsx]
+  noon images <input-file> --out-dir <dir> [--limit N] [--interval-ms 300] [--overwrite]
+       [--all-images] [--embed-xlsx <out.xlsx>] [--proxy <url>]
   noon reviews <sku> [--site uae-en] [--ratings 1,2,3] [--verified] [--sort time|high|low|helpful]
        [--grouped] [--with-ai-summary] [--format json|csv|xlsx] [--out <file>]
   noon market-summary [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
-       [--pages 1..10] [--title-include <regex>] [--title-exclude <regex>] [--format json|csv|xlsx] [--out <file>]
+       [--pages 1..50] [--start-page <n>] [--exact-title <terms>] [--title-include <regex>] [--title-exclude <regex>] [--format json|csv|xlsx] [--out <file>]
   noon new-winners [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
        [--window 30_days] [--min-rating 0] [--limit 25] [--title-include <regex>] [--title-exclude <regex>]
-  noon snapshot save [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en] [--pages 1..10] [--db <sqlite>]
+  noon snapshot save [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en] [--pages 1..50] [--db <sqlite>]
        [--replace-today] [--keep-offers] [--rank-by <metric>] [--top <n>]
   noon snapshot list [--site <site>] [--target <target>] [--query <keyword>] [--keyword <keyword>]
        [--source-type category|search] [--limit 20] [--db <sqlite>] [--format json|csv|xlsx] [--out <file>]
@@ -127,6 +130,14 @@ const PARSE_OPTIONS = {
   keyword: { type: 'string' },
   'title-include': { type: 'string' },
   'title-exclude': { type: 'string' },
+  'exact-title': { type: 'string' },
+  'start-page': { type: 'string' },
+  'out-dir': { type: 'string' },
+  'interval-ms': { type: 'string' },
+  overwrite: { type: 'boolean' },
+  'all-images': { type: 'boolean' },
+  'embed-xlsx': { type: 'string' },
+  proxy: { type: 'string' },
   'no-fallback': { type: 'boolean' },
   'json-array': { type: 'boolean' },
   'source-type': { type: 'string' },
@@ -231,6 +242,10 @@ function makeMeta(command, result, opts, extra = {}) {
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
     hitsPerPageObserved: result?.hitsPerPageObserved ?? null,
+    bsrCoveragePct: result?.bsrCoveragePct ?? null,
+    ratedCoveragePct: result?.ratedCoveragePct ?? null,
+    startPage: result?.startPage ?? null,
+    endPage: result?.endPage ?? null,
     keepOffers: result?.keepOffers ?? false,
     savedRowCount: result?.savedRowCount ?? null,
     savedAdCount: result?.savedAdCount ?? null,
@@ -296,6 +311,8 @@ function getCatalogOptions(opts, positionalSlug, siteKey) {
     top: parseNumberOption(opts.top, 'top'),
     titleInclude: opts['title-include'],
     titleExclude: opts['title-exclude'],
+    exactTitle: opts['exact-title'],
+    startPage: parseNumberOption(opts['start-page'], 'start-page'),
     sweepSorts: Boolean(opts['sweep-sorts']),
     sorts: opts.sorts,
   };
@@ -380,7 +397,7 @@ async function runCommand(opts, positionals) {
         makeMeta('help', null, opts),
         { version: packageVersion, usage: USAGE, commands: [
           'browser start|status|stop', 'doctor', 'categories', 'category', 'search', 'suggest',
-          'pdp', 'reviews', 'market-summary', 'new-winners',
+          'pdp', 'images', 'reviews', 'market-summary', 'new-winners',
           'snapshot save|list|diff|history',
         ] },
       ),
@@ -534,6 +551,10 @@ async function runCommand(opts, positionals) {
             keepOffers: catalog.keepOffers,
             multiOfferSkuCount: catalog.multiOfferSkuCount,
             hitsPerPageObserved: catalog.hitsPerPageObserved,
+            bsrCoveragePct: catalog.bsrCoveragePct,
+            ratedCoveragePct: catalog.ratedCoveragePct,
+            startPage: catalog.startPage,
+            endPage: catalog.endPage,
             rankBy: catalog.rankBy,
             top: catalog.top,
             organicRawCount: catalog.organicRawCount,
@@ -727,6 +748,37 @@ async function runCommand(opts, positionals) {
     };
   }
 
+  if (command === 'images') {
+    const inputFile = positionals[1];
+    if (!inputFile) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'Usage: noon images <input-file> --out-dir <dir> [--limit N] [--interval-ms 300] [--overwrite] [--all-images] [--embed-xlsx <out.xlsx>] [--proxy <url>]',
+      );
+    }
+    const outDir = opts['out-dir'];
+    if (!outDir) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'Usage: noon images <input-file> --out-dir <dir> [--limit N] [--interval-ms 300] [--overwrite] [--all-images] [--embed-xlsx <out.xlsx>] [--proxy <url>]',
+      );
+    }
+    const intervalRaw = parseNumberOption(opts['interval-ms'], 'interval-ms');
+    const limitRaw = parseNumberOption(opts.limit, 'limit');
+    const result = await downloadProductImages({
+      inputPath: inputFile,
+      outDir,
+      limit: limitRaw,
+      intervalMs: intervalRaw ?? 300,
+      overwrite: Boolean(opts.overwrite),
+      allImages: Boolean(opts['all-images']),
+      embedXlsxPath: opts['embed-xlsx'] || null,
+      proxyUrl: opts.proxy || undefined,
+    });
+    const meta = makeMeta('images', result, opts, { savedTo: result.manifestPath ?? null });
+    return { envelope: makeOkEnvelope(meta, result), exitCode: 0 };
+  }
+
   if (command === 'reviews') {
     const sku = positionals[1];
     if (!sku) {
@@ -792,6 +844,10 @@ async function runCommand(opts, positionals) {
         keepOffers: catalog.keepOffers,
         multiOfferSkuCount: catalog.multiOfferSkuCount,
         hitsPerPageObserved: catalog.hitsPerPageObserved,
+        bsrCoveragePct: catalog.bsrCoveragePct,
+        ratedCoveragePct: catalog.ratedCoveragePct,
+        startPage: catalog.startPage,
+        endPage: catalog.endPage,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -846,6 +902,10 @@ async function runCommand(opts, positionals) {
         keepOffers: catalog.keepOffers,
         multiOfferSkuCount: catalog.multiOfferSkuCount,
         hitsPerPageObserved: catalog.hitsPerPageObserved,
+        bsrCoveragePct: catalog.bsrCoveragePct,
+        ratedCoveragePct: catalog.ratedCoveragePct,
+        startPage: catalog.startPage,
+        endPage: catalog.endPage,
       };
     });
     const exported = await maybeExport(opts, result, result.winners, 'NewWinners', {
