@@ -12,6 +12,47 @@ function toFiniteNumber(value) {
   return null;
 }
 
+function isPlainObjectValue(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function formatPriceDisplay(amount, currency) {
+  const n = toFiniteNumber(amount);
+  if (n === null) return null;
+  const cur =
+    typeof currency === 'string' && currency.trim() ? currency.trim().toUpperCase() : '';
+  return cur ? `${cur} ${n.toFixed(2)}` : n.toFixed(2);
+}
+
+export function normalizeBrandAliases(input) {
+  if (input === undefined || input === null) return null;
+  if (!isPlainObjectValue(input)) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      'brandAliases must be a plain object mapping raw brand/code strings to canonical brand names.',
+    );
+  }
+  const out = {};
+  for (const [rawKey, rawVal] of Object.entries(input)) {
+    if (typeof rawKey !== 'string' || typeof rawVal !== 'string') {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'brandAliases keys and values must be non-empty strings.',
+      );
+    }
+    const key = rawKey.trim();
+    const val = rawVal.trim();
+    if (!key || !val) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'brandAliases keys and values must be non-empty strings.',
+      );
+    }
+    out[key.toLowerCase()] = val;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export function productKey(item) {
   if (!item || typeof item !== 'object') return '';
   const sku = item.sku || item.catalog_sku || item.offer_code;
@@ -109,8 +150,9 @@ function facetLookup(brandFacetMap, lowerKey) {
   return null;
 }
 
-export function applyCanonicalBrands(items, { brandFacetMap } = {}) {
+export function applyCanonicalBrands(items, { brandFacetMap, brandAliases } = {}) {
   const list = Array.isArray(items) ? items : [];
+  const aliases = normalizeBrandAliases(brandAliases);
   const variantsByKey = new Map();
   const addVariant = (key, label) => {
     if (!key || !label) return;
@@ -163,6 +205,22 @@ export function applyCanonicalBrands(items, { brandFacetMap } = {}) {
         ? ''
         : String(item.brand_code).trim();
     const codeKey = brandCode.toLowerCase();
+    if (aliases) {
+      const brandAliasKey = rawBrand.toLowerCase();
+      const aliasTarget =
+        (brandAliasKey &&
+          Object.prototype.hasOwnProperty.call(aliases, brandAliasKey) &&
+          aliases[brandAliasKey]) ||
+        (codeKey &&
+          Object.prototype.hasOwnProperty.call(aliases, codeKey) &&
+          aliases[codeKey]) ||
+        null;
+      if (aliasTarget) {
+        item.brand_canonical = aliasTarget;
+        item.brand_source = 'brand_alias';
+        continue;
+      }
+    }
     if (rawBrand) {
       item.brand_canonical = canonicalByKey.get(rawBrand.toLowerCase()) ?? rawBrand;
       item.brand_source = 'brand';
@@ -193,6 +251,196 @@ export function applyCanonicalBrands(items, { brandFacetMap } = {}) {
     item.brand_source = 'unknown';
   }
   return list;
+}
+
+function extractMeasurements(text) {
+  const source = typeof text === 'string' ? text : '';
+  const result = {
+    data_size: [],
+    volume: [],
+    power_w: [],
+    battery_mah: [],
+    energy_wh: [],
+  };
+  if (!source) return result;
+  const defs = [
+    {
+      dim: 'data_size',
+      pattern: /(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB)(?!\s*(?:\/s|ps|bps|hz|rpm))\b/gi,
+      factor: (unit) => {
+        switch (unit) {
+          case 'KB':
+            return 0.001;
+          case 'MB':
+            return 1;
+          case 'GB':
+            return 1000;
+          case 'TB':
+            return 1000000;
+          default:
+            return null;
+        }
+      },
+    },
+    {
+      dim: 'volume',
+      pattern: /(\d+(?:\.\d+)?)\s*(ML|L)(?!\s*(?:\/s|ps|bps|hz|rpm))\b/gi,
+      factor: (unit) => (unit === 'L' ? 1000 : unit === 'ML' ? 1 : null),
+    },
+    {
+      dim: 'power_w',
+      pattern: /(\d+(?:\.\d+)?)\s*(KW|W)(?!\s*(?:h|\/s|ps|bps|hz|rpm))\b/gi,
+      factor: (unit) => (unit === 'KW' ? 1000 : unit === 'W' ? 1 : null),
+    },
+    {
+      dim: 'battery_mah',
+      pattern: /(\d+(?:\.\d+)?)\s*(MAH)\b/gi,
+      factor: () => 1,
+    },
+    {
+      dim: 'energy_wh',
+      pattern: /(\d+(?:\.\d+)?)\s*(WH)\b/gi,
+      factor: () => 1,
+    },
+  ];
+  for (const def of defs) {
+    const re = new RegExp(def.pattern.source, def.pattern.flags);
+    let match;
+    while ((match = re.exec(source)) !== null) {
+      const val = Number(match[1]);
+      const factor = def.factor(String(match[2] || '').toUpperCase());
+      if (!Number.isFinite(val) || factor === null) continue;
+      result[def.dim].push({
+        dim: def.dim,
+        val: val * factor,
+        raw: match[0].trim(),
+      });
+    }
+  }
+  return result;
+}
+
+export function detectDataQualityWarnings(record) {
+  const warnings = [];
+  const safe = record && typeof record === 'object' ? record : {};
+  const brandCodeRaw = String(safe.brand_code ?? '').trim();
+  const brandRaw = String(safe.brand ?? '').trim();
+  if (
+    safe.brand_source === 'generic' ||
+    brandCodeRaw.toLowerCase() === 'generic' ||
+    brandRaw.toLowerCase() === 'generic'
+  ) {
+    warnings.push({
+      code: 'generic_brand_verify_image',
+      severity: 'info',
+      field: 'brand',
+      message:
+        'Listed as Generic brand; inspect product image/specs/description to verify whether a small brand is hidden under Generic.',
+      details: {
+        brand: safe.brand ?? null,
+        brand_code: safe.brand_code ?? null,
+        brand_source: safe.brand_source ?? null,
+      },
+    });
+  }
+
+  let specs = {};
+  if (isPlainObjectValue(safe.specifications)) {
+    specs = safe.specifications;
+  } else if (isPlainObjectValue(safe.plp_specifications)) {
+    specs = safe.plp_specifications;
+  } else if (typeof safe.specifications_json === 'string') {
+    try {
+      const parsed = JSON.parse(safe.specifications_json);
+      if (isPlainObjectValue(parsed)) specs = parsed;
+    } catch {
+      specs = {};
+    }
+  }
+
+  const titleMeasurements = extractMeasurements(String(safe.name || safe.title || ''));
+  const skipSpecKeyRe =
+    /speed|rate|read|write|transfer|cache|buffer|bandwidth|weight|dimension|height|width|length|depth|warranty|frequency|voltage|current|amp/i;
+  for (const [specKey, rawSpecVal] of Object.entries(specs)) {
+    if (rawSpecVal === null || rawSpecVal === undefined) continue;
+    if (typeof rawSpecVal !== 'string' && typeof rawSpecVal !== 'number') continue;
+    const specValText = String(rawSpecVal);
+    if (!specValText.trim()) continue;
+    if (skipSpecKeyRe.test(specKey)) continue;
+    const eligible = new Set();
+    if (
+      /storage|capacity|memory|size|disk|ssd|hdd|rom/i.test(specKey) &&
+      !/\bram\b/i.test(specKey)
+    ) {
+      eligible.add('data_size');
+    }
+    if (/capacity|volume|size/i.test(specKey)) eligible.add('volume');
+    if (/power|watt|output/i.test(specKey)) eligible.add('power_w');
+    if (/battery|capacity|energy/i.test(specKey)) {
+      eligible.add('battery_mah');
+      eligible.add('energy_wh');
+    }
+    if (!eligible.size) continue;
+    const specMeasurements = extractMeasurements(specValText);
+    for (const dim of eligible) {
+      const titleList = titleMeasurements[dim] || [];
+      if (!titleList.length) continue;
+      const specList = specMeasurements[dim] || [];
+      for (const sm of specList) {
+        if (!(sm.val > 0)) continue;
+        const hasCloseMatch = titleList.some((tm) => {
+          if (!(tm.val > 0)) return false;
+          const r = Math.max(tm.val, sm.val) / Math.min(tm.val, sm.val);
+          return r <= 1.01;
+        });
+        if (hasCloseMatch) continue;
+        let closest = null;
+        let closestRatio = Infinity;
+        for (const tm of titleList) {
+          if (!(tm.val > 0)) continue;
+          const r = Math.max(tm.val, sm.val) / Math.min(tm.val, sm.val);
+          if (r < closestRatio) {
+            closestRatio = r;
+            closest = tm;
+          }
+        }
+        if (!closest) continue;
+        const ratio = closestRatio;
+        if (ratio <= 1.01) continue;
+        const ratioRounded = Math.round(ratio * 1000) / 1000;
+        if (sm.dim === 'data_size' && ratio > 1.01 && ratio <= 1.05) {
+          warnings.push({
+            code: 'spec_unit_conversion_diff',
+            severity: 'info',
+            field: specKey,
+            message: `Title (${closest.raw}) and spec "${specKey}" (${sm.raw}) differ by decimal/binary unit convention (ratio ${ratioRounded}x).`,
+            details: {
+              dimension: sm.dim,
+              titleRaw: closest.raw,
+              specKey,
+              specRaw: sm.raw,
+              ratio: ratioRounded,
+            },
+          });
+        } else if (ratio >= 2) {
+          warnings.push({
+            code: 'spec_capacity_mismatch',
+            severity: 'warn',
+            field: specKey,
+            message: `Title (${closest.raw}) conflicts with spec "${specKey}" (${sm.raw}) by ${ratioRounded}x; verify listing accuracy.`,
+            details: {
+              dimension: sm.dim,
+              titleRaw: closest.raw,
+              specKey,
+              specRaw: sm.raw,
+              ratio: ratioRounded,
+            },
+          });
+        }
+      }
+    }
+  }
+  return warnings;
 }
 
 export function annotateSharedReviewPools(items, { minRatingCount = 5 } = {}) {
@@ -658,6 +906,58 @@ export function computeMarketSummary(catalogResult) {
   const brandRows = rankShare(brandCounts, uniqueCount, 'brand');
   const sellerRows = rankShare(sellerCounts, uniqueCount, 'seller_name');
   topBsr.sort((a, b) => a.bsr_numeric - b.bsr_numeric);
+  const priceQuantiles = computeQuantiles(prices);
+  let priceOutliers;
+  if (
+    prices.length >= 5 &&
+    priceQuantiles.median !== null &&
+    priceQuantiles.median > 0
+  ) {
+    const median = priceQuantiles.median;
+    const lowCut = median * 0.25;
+    const highCut = median * 4;
+    const lowThreshold = Math.round(lowCut * 100) / 100;
+    const highThreshold = Math.round(highCut * 100) / 100;
+    const outliers = [];
+    for (const item of organic) {
+      const price = effectivePrice(item);
+      if (price === null) continue;
+      if (price < lowCut || price > highCut) {
+        const ratio = price / median;
+        outliers.push({
+          _extremity: Math.max(ratio, 1 / ratio),
+          sku: item.sku ?? null,
+          name: item.name ?? null,
+          brand: item.brand_canonical || item.brand || null,
+          effective_price: price,
+          price_display: formatPriceDisplay(price, item.currency || result.currency),
+          ratioToMedian: Math.round(ratio * 100) / 100,
+          direction: price < lowCut ? 'low' : 'high',
+        });
+      }
+    }
+    outliers.sort(
+      (a, b) =>
+        b._extremity - a._extremity ||
+        String(a.sku ?? '').localeCompare(String(b.sku ?? '')),
+    );
+    const items = outliers.slice(0, 20).map(({ _extremity, ...rest }) => rest);
+    priceOutliers = {
+      median,
+      lowThreshold,
+      highThreshold,
+      count: outliers.length,
+      items,
+    };
+  } else {
+    priceOutliers = {
+      median: priceQuantiles.median,
+      lowThreshold: null,
+      highThreshold: null,
+      count: 0,
+      items: [],
+    };
+  }
 
   return {
     site: result.site || null,
@@ -693,7 +993,8 @@ export function computeMarketSummary(catalogResult) {
     brandSourceBreakdown,
     sellerShareTop10: sellerRows.slice(0, 10),
     sellerCount: sellerRows.length,
-    priceQuantiles: computeQuantiles(prices),
+    priceQuantiles,
+    priceOutliers,
     fulfillmentBreakdown: {
       byType: Object.fromEntries(Array.from(fulfillmentCounts.entries()).sort((a, b) => b[1] - a[1])),
       expressCount,

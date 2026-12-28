@@ -21,7 +21,12 @@ import {
   productKey,
   annotateOfferCoverage,
   rankAndLimitProducts,
+  formatPriceDisplay,
+  normalizeBrandAliases,
+  detectDataQualityWarnings,
 } from './analytics.mjs';
+
+export { formatPriceDisplay };
 
 export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'captured_at_utc',
@@ -44,6 +49,7 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'price',
   'sale_price',
   'effective_price',
+  'price_display',
   'best_price',
   'discount_pct',
   'currency',
@@ -80,6 +86,157 @@ const CATALOG_BASE = 'https://www.noon.com/_vs/nc/mp-customer-catalog-api/api/v3
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function emitProgress(onProgress, event) {
+  if (typeof onProgress !== 'function') return;
+  try {
+    const result = onProgress(event);
+    if (result && typeof result.then === 'function') {
+      result.catch(() => {});
+    }
+  } catch {
+    // progress callbacks must never break a fetch
+  }
+}
+
+const FACET_CODE_RE = /^[a-z0-9][a-z0-9_-]*$/i;
+
+function normalizeFacetValueList(rawValues, label) {
+  let values;
+  if (typeof rawValues === 'string') {
+    values = rawValues.split(',');
+  } else if (Array.isArray(rawValues)) {
+    values = rawValues;
+  } else {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Invalid facet values for "${label}". Use strings or arrays of strings.`,
+    );
+  }
+  const out = [];
+  const seen = new Set();
+  for (const raw of values) {
+    if (typeof raw !== 'string') {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Facet values for "${label}" must be strings.`,
+      );
+    }
+    const val = raw.trim();
+    if (!val) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Facet values for "${label}" must not be empty.`,
+      );
+    }
+    if (seen.has(val)) continue;
+    seen.add(val);
+    out.push(val);
+  }
+  if (!out.length) {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      `Facet "${label}" requires at least one non-empty value.`,
+    );
+  }
+  return out;
+}
+
+export function parseFacetFilters(input) {
+  if (input === undefined || input === null || input === '') return null;
+  if (Array.isArray(input) && input.length === 0) return null;
+  if (isPlainObject(input) && Object.keys(input).length === 0) return null;
+  const parsed = {};
+  const addValues = (rawCode, values) => {
+    if (typeof rawCode !== 'string') {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'Facet codes must be non-empty strings.',
+      );
+    }
+    const code = rawCode.trim();
+    if (!code || !FACET_CODE_RE.test(code)) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Invalid facet code "${rawCode}". Facet codes must match /^[a-z0-9][a-z0-9_-]*$/i.`,
+      );
+    }
+    const list = normalizeFacetValueList(values, code);
+    const existing = parsed[code] || [];
+    for (const val of list) {
+      if (!existing.includes(val)) existing.push(val);
+    }
+    parsed[code] = existing;
+  };
+  const addStringEntry = (entry) => {
+    if (typeof entry !== 'string') {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        'Each facet filter must be a "code=value" string.',
+      );
+    }
+    const eqIdx = entry.indexOf('=');
+    if (eqIdx <= 0) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Invalid facet "${entry}". Use "<code>=<value>" (e.g. --facet capacity=1_tb,2_tb).`,
+      );
+    }
+    addValues(entry.slice(0, eqIdx), entry.slice(eqIdx + 1));
+  };
+  if (typeof input === 'string') {
+    addStringEntry(input);
+  } else if (Array.isArray(input)) {
+    for (const entry of input) addStringEntry(entry);
+  } else if (isPlainObject(input)) {
+    for (const [rawCode, rawValues] of Object.entries(input)) {
+      addValues(rawCode, rawValues);
+    }
+  } else {
+    throw new NoonToolError(
+      ERROR_CODES.INVALID_ARGS,
+      'facets must be a "code=value" string, an array of such strings, or a { code: value(s) } object.',
+    );
+  }
+  return Object.keys(parsed).length ? parsed : null;
+}
+
+export function parseBrandAliasesInput(input, { fsModule } = {}) {
+  if (input === undefined || input === null || input === '') return null;
+  if (isPlainObject(input)) {
+    return normalizeBrandAliases(input);
+  }
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('{')) {
+      try {
+        return normalizeBrandAliases(JSON.parse(trimmed));
+      } catch (err) {
+        if (err instanceof NoonToolError) throw err;
+        throw new NoonToolError(
+          ERROR_CODES.INVALID_ARGS,
+          `Invalid brandAliases JSON: ${err?.message || String(err)}`,
+        );
+      }
+    }
+    try {
+      const fsMod = fsModule || fsSync;
+      const text = fsMod.readFileSync(trimmed, 'utf8');
+      return normalizeBrandAliases(JSON.parse(text));
+    } catch (err) {
+      if (err instanceof NoonToolError) throw err;
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Unable to read or parse brandAliases file "${trimmed}": ${err?.message || String(err)}`,
+      );
+    }
+  }
+  throw new NoonToolError(
+    ERROR_CODES.INVALID_ARGS,
+    'brandAliases must be a plain object, a JSON string, or a path to a JSON file.',
+  );
 }
 
 function toNumberOrNull(value) {
@@ -1087,6 +1244,8 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
   else if (brandCode) brandSource = 'brand_code';
   const plpSpecifications = normalizePlpSpecifications(source.plp_specifications);
   const sellingFast = isSellingFastHit(source);
+  const rowCurrency = source.currency || siteConfig.currency;
+  const effectivePriceVal = salePrice ?? price ?? bestPrice;
 
   const offerCode = source.offer_code ?? source.offerCode ?? null;
   const row = {
@@ -1109,10 +1268,11 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     name: source.name || source.product_title || source.title || null,
     price,
     sale_price: salePrice,
-    effective_price: salePrice ?? price ?? bestPrice,
+    effective_price: effectivePriceVal,
+    price_display: formatPriceDisplay(effectivePriceVal, rowCurrency),
     best_price: bestPrice,
     discount_pct: discountPct,
-    currency: source.currency || siteConfig.currency,
+    currency: rowCurrency,
     is_express: isExpress,
     fulfillment_type: fulfillmentType,
     delivery_eta: extractDeliveryEta(source),
@@ -1214,6 +1374,7 @@ export function buildCatalogApiUrl({
   priceDrop,
   brand,
   partner,
+  facets,
   query,
 } = {}) {
   resolveSite(site);
@@ -1240,6 +1401,7 @@ export function buildCatalogApiUrl({
       `Invalid price-drop window "${priceDrop}". Use 7_days, 30_days, or 365_days.`,
     );
   }
+  const parsedFacets = parseFacetFilters(facets);
 
   let base;
   const params = ['ps=true'];
@@ -1275,6 +1437,13 @@ export function buildCatalogApiUrl({
   }
   if (partner) {
     params.push(`f[partner][]=${encodeURIComponent(String(partner))}`);
+  }
+  if (parsedFacets) {
+    for (const [code, values] of Object.entries(parsedFacets)) {
+      for (const val of values) {
+        params.push(`f[${encodeURIComponent(code)}][]=${encodeURIComponent(val)}`);
+      }
+    }
   }
   return `${base}?${params.join('&')}`;
 }
@@ -1531,6 +1700,26 @@ async function collectCatalog(session, options, isSearch) {
   const exactTitleRe = hasExactTitle ? buildExactTitleRegex(options.exactTitle) : null;
   const rankBy = options.rankBy;
   const top = options.top;
+  const parsedFacets = parseFacetFilters(options.facets);
+  const parsedAliases = parseBrandAliasesInput(options.brandAliases);
+  const enrichPdp = Boolean(options.enrichPdp);
+  const enrichPdpLimitExplicit =
+    options.enrichPdpLimit !== undefined &&
+    options.enrichPdpLimit !== null &&
+    options.enrichPdpLimit !== '';
+  let enrichPdpLimit = 50;
+  if (enrichPdpLimitExplicit || enrichPdp) {
+    const rawLimit = enrichPdpLimitExplicit ? Number(options.enrichPdpLimit) : 50;
+    if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
+      throw new NoonToolError(
+        ERROR_CODES.INVALID_ARGS,
+        `Invalid enrichPdpLimit "${options.enrichPdpLimit}". Must be an integer between 1 and 200.`,
+      );
+    }
+    enrichPdpLimit = rawLimit;
+  }
+  const enrichPdpMissingOnly = options.enrichPdpMissingOnly !== false;
+  const onProgress = options.onProgress;
   // Validate local ranking/top options before any network fetch.
   rankAndLimitProducts([], { rankBy, top });
   const capturedAtUtc = new Date().toISOString();
@@ -1580,6 +1769,7 @@ async function collectCatalog(session, options, isSearch) {
         priceDrop: options.priceDrop,
         brand: options.brand,
         partner: options.partner,
+        facets: parsedFacets,
         query: isSearch ? rawQuery : undefined,
       });
       const response = await session.fetchApiJson({
@@ -1647,7 +1837,7 @@ async function collectCatalog(session, options, isSearch) {
     }
   }
 
-  applyCanonicalBrands(rawItems, { brandFacetMap });
+  applyCanonicalBrands(rawItems, { brandFacetMap, brandAliases: parsedAliases });
 
   const rawRowCount = rawItems.length;
   const adCount = rawItems.filter((item) => item.is_sponsored).length;
@@ -1705,6 +1895,148 @@ async function collectCatalog(session, options, isSearch) {
     (titleIncludeRe || titleExcludeRe || exactTitleRe) && preFilterCount > 0
       ? Math.round((items.length / preFilterCount) * 10000) / 100
       : null;
+  let enrichmentSummary = null;
+  if (enrichPdp) {
+    for (const item of items) {
+      if (item && typeof item === 'object') item.pdp_enriched = false;
+    }
+    const candidateItems = items.filter((item) => {
+      if (!enrichPdpMissingOnly) return true;
+      const missingBrand = !item.brand || item.brand_source === 'unknown';
+      const missingRatingCount =
+        item.rating_count === null || item.rating_count === undefined;
+      return missingBrand || missingRatingCount;
+    });
+    const candidates = candidateItems.length;
+    const withSku = candidateItems.filter(
+      (item) =>
+        item &&
+        item.sku !== null &&
+        item.sku !== undefined &&
+        String(item.sku).trim() !== '',
+    );
+    const toEnrich = withSku.slice(0, enrichPdpLimit);
+    const errors = [];
+    const pdpSpecsByItem = new Map();
+    const enrichStartedAt = Date.now();
+    let attempted = 0;
+    let enriched = 0;
+    let failed = 0;
+    for (const item of toEnrich) {
+      attempted += 1;
+      try {
+        const pdp = await fetchPdp(session, {
+          site: siteConfig.site,
+          skuOrUrl: item.sku,
+          mode: 'api',
+          withCarousels: false,
+        });
+        if (!item.brand && pdp.brand) item.brand = pdp.brand;
+        if (!item.brand_code && pdp.brandCode) item.brand_code = pdp.brandCode;
+        if (
+          item.rating_value === null &&
+          pdp.rating &&
+          pdp.rating.value !== null &&
+          pdp.rating.value !== undefined
+        ) {
+          item.rating_value = pdp.rating.value;
+        }
+        if (
+          item.rating_count === null &&
+          pdp.rating &&
+          pdp.rating.count !== null &&
+          pdp.rating.count !== undefined
+        ) {
+          item.rating_count = pdp.rating.count;
+        }
+        if (!item.best_seller_rank && pdp.bestSellerRank) {
+          item.best_seller_rank = pdp.bestSellerRank;
+        }
+        if (
+          item.bsr_numeric === null &&
+          pdp.bsrNumeric !== null &&
+          pdp.bsrNumeric !== undefined
+        ) {
+          item.bsr_numeric = pdp.bsrNumeric;
+        }
+        if (!item.bsr_category && pdp.bsrCategory) item.bsr_category = pdp.bsrCategory;
+        if (!item.image_url && Array.isArray(pdp.images) && pdp.images[0]) {
+          item.image_url = pdp.images[0];
+        }
+        if (!item.seller_name && (pdp.store_name || pdp.offers?.seller)) {
+          item.seller_name = pdp.store_name || pdp.offers?.seller;
+        }
+        item.pdp_enriched = true;
+        item.fulfillment_channel = pdp.fulfillment_channel ?? null;
+        item.fulfillment_flags = Array.isArray(pdp.fulfillment_flags)
+          ? pdp.fulfillment_flags
+          : [];
+        item.is_fbn = Boolean(pdp.is_fbn);
+        item.is_global = Boolean(pdp.is_global);
+        item.is_longhaul = Boolean(pdp.is_longhaul);
+        item.is_marketplace = Boolean(pdp.is_marketplace);
+        item.is_cross_border_official = Boolean(pdp.is_cross_border_official);
+        item.delivery_eta_text = pdp.delivery_eta_text ?? null;
+        item.estimated_delivery_date = pdp.estimated_delivery_date ?? null;
+        item.estimated_delivery_date_iso = pdp.estimated_delivery_date_iso ?? null;
+        item.delivery_days_estimate = pdp.delivery_days_estimate ?? null;
+        item.store_name = pdp.store_name ?? null;
+        item.partner_code = pdp.partner_code ?? null;
+        item.best_price_with_offers = pdp.bestPriceWithOffers?.price ?? null;
+        item.best_price_coupon_code = pdp.bestPriceWithOffers?.couponCode ?? null;
+        pdpSpecsByItem.set(item, pdp.specifications ?? {});
+        enriched += 1;
+        emitProgress(onProgress, {
+          stage: 'enrich_pdp',
+          completed: attempted,
+          total: toEnrich.length,
+          succeeded: enriched,
+          resumed: 0,
+          failed,
+          sku: item.sku,
+          elapsedMs: Date.now() - enrichStartedAt,
+          message: `enriched ${item.sku}`,
+        });
+      } catch (err) {
+        if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
+          throw err;
+        }
+        failed += 1;
+        errors.push({ sku: item.sku, error: err?.message || String(err) });
+        item.pdp_enriched = false;
+        emitProgress(onProgress, {
+          stage: 'enrich_pdp',
+          completed: attempted,
+          total: toEnrich.length,
+          succeeded: enriched,
+          resumed: 0,
+          failed,
+          sku: item.sku,
+          elapsedMs: Date.now() - enrichStartedAt,
+          message: `failed ${item.sku}: ${err?.message || String(err)}`,
+        });
+      }
+    }
+    applyCanonicalBrands(items, { brandFacetMap, brandAliases: parsedAliases });
+    for (const [item, specs] of pdpSpecsByItem.entries()) {
+      item.data_quality_warnings = detectDataQualityWarnings({
+        ...item,
+        specifications: specs,
+      });
+    }
+    enrichmentSummary = {
+      enabled: true,
+      missingOnly: enrichPdpMissingOnly,
+      limit: enrichPdpLimit,
+      candidates,
+      attempted,
+      enriched,
+      skipped: candidates - attempted,
+      failed,
+      capped: candidates > enrichPdpLimit,
+      errors,
+    };
+  }
   if (
     (rankBy !== undefined && rankBy !== null) ||
     (top !== undefined && top !== null)
@@ -1793,6 +2125,7 @@ async function collectCatalog(session, options, isSearch) {
     perSliceStats: sweepSorts ? perSliceStats : null,
     sharedReviewPoolGroupCount: sharedPoolStats.sharedReviewPoolGroupCount,
     sharedReviewPoolSkuCount: sharedPoolStats.sharedReviewPoolSkuCount,
+    enrichmentSummary,
     filters: {
       sort: options.sort || sortsToRun[0] || 'popularity',
       newArrivals: options.newArrivals || null,
@@ -1805,6 +2138,10 @@ async function collectCatalog(session, options, isSearch) {
       startPage,
       rankBy: rankBy ?? null,
       top: top ?? null,
+      facets: parsedFacets,
+      enrichPdp,
+      enrichPdpLimit,
+      enrichPdpMissingOnly,
     },
   };
 }
@@ -2040,6 +2377,8 @@ function normalizeApiOffer(offer, variant, product, options = {}) {
     salePrice ??
     price ??
     null;
+  const currency =
+    raw.currency || raw.price_currency || options?.currency || product?.currency || null;
   const stock = toNumberOrNull(
     firstDefined(raw, ['stock', 'stock_quantity', 'inventory', 'quantity', 'stock_minimum_quantity']),
   );
@@ -2079,6 +2418,7 @@ function normalizeApiOffer(offer, variant, product, options = {}) {
     price,
     sale_price: salePrice,
     effective_price: effectivePrice,
+    price_display: formatPriceDisplay(effectivePrice, currency),
     stock,
     is_express: isExpress,
     fulfillment_type: fulfillmentType,
@@ -2324,7 +2664,10 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl, now 
       if (!isPlainObject(variant)) continue;
       const offers = Array.isArray(variant.offers) ? variant.offers : [];
       for (const offer of offers) {
-        const normalizedOffer = normalizeApiOffer(offer, variant, p, { now });
+        const normalizedOffer = normalizeApiOffer(offer, variant, p, {
+          now,
+          currency: p.currency || config.currency,
+        });
         allOffers.push(normalizedOffer);
         offerPairs.push({
           raw: isPlainObject(offer) ? offer : {},
@@ -2414,6 +2757,13 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl, now 
     toNumberOrNull(firstDefined(p, ['rating_count', 'ratingCount'])) ??
     toNumberOrNull(ratingSource.count ?? ratingSource.reviewCount);
   const resolvedSku = p.sku || sku || null;
+  const pdpCurrency = p.currency || config.currency;
+  const dataQualityWarnings = detectDataQualityWarnings({
+    brand: p.brand || null,
+    brand_code: p.brand_code || p.brandCode || null,
+    name,
+    specifications,
+  });
   const resolvedPdpUrl =
     pdpUrl ||
     (resolvedSku
@@ -2552,8 +2902,10 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl, now 
       price: primaryPrice,
       salePrice: primarySalePrice,
       effectivePrice: primaryEffectivePrice,
+      priceDisplay: formatPriceDisplay(primaryEffectivePrice, pdpCurrency),
+      price_display: formatPriceDisplay(primaryEffectivePrice, pdpCurrency),
       listPrice: primaryPrice,
-      currency: p.currency || config.currency,
+      currency: pdpCurrency,
       seller: primaryStoreName,
       storeName: primaryStoreName,
       store_name: primaryStoreName,
@@ -2655,6 +3007,7 @@ export function normalizePdpApiResponse(payload, { siteConfig, sku, pdpUrl, now 
     bestPriceWithOffers,
     paymentOffers,
     cobrandCashback,
+    dataQualityWarnings,
     capturedNetworkCount: 1,
   };
 }
@@ -2829,6 +3182,15 @@ export async function fetchPdp(
   const ssrClassification = classifyFulfillmentChannel({
     store_name: ssrSellerName,
   });
+  const ssrName = productNode?.name || snapshot.title || null;
+  const ssrEffectivePrice = toNumberOrNull(offerNode?.price);
+  const ssrOfferCurrency = offerNode?.priceCurrency || siteConfig.currency;
+  const ssrDataQualityWarnings = detectDataQualityWarnings({
+    brand: brandName || null,
+    brand_code: null,
+    name: ssrName,
+    specifications,
+  });
 
   return {
     dataSource: 'pdp_ssr_ldjson',
@@ -2838,7 +3200,7 @@ export async function fetchPdp(
     pdpUrl,
     url: snapshot.url || pdpUrl,
     title: snapshot.title || productNode?.name || null,
-    name: productNode?.name || snapshot.title || null,
+    name: ssrName,
     description: productNode?.description || null,
     featureBullets: [],
     brand: brandName,
@@ -2855,12 +3217,14 @@ export async function fetchPdp(
         : [],
     specifications,
     offers: {
-      price: toNumberOrNull(offerNode?.price),
+      price: ssrEffectivePrice,
       salePrice: toNumberOrNull(
         offerNode?.priceSpecification?.price ?? offerNode?.priceSpecification?.[0]?.price,
       ),
-      effectivePrice: toNumberOrNull(offerNode?.price),
-      currency: offerNode?.priceCurrency || siteConfig.currency,
+      effectivePrice: ssrEffectivePrice,
+      priceDisplay: formatPriceDisplay(ssrEffectivePrice, ssrOfferCurrency),
+      price_display: formatPriceDisplay(ssrEffectivePrice, ssrOfferCurrency),
+      currency: ssrOfferCurrency,
       listPrice: toNumberOrNull(
         offerNode?.priceSpecification?.price ?? offerNode?.priceSpecification?.[0]?.price,
       ),
@@ -2959,6 +3323,7 @@ export async function fetchPdp(
     bestPriceWithOffers,
     paymentOffers: [],
     cobrandCashback: null,
+    dataQualityWarnings: ssrDataQualityWarnings,
     capturedNetworkCount: Array.isArray(snapshot.capturedNetworkJson)
       ? snapshot.capturedNetworkJson.length
       : 0,
@@ -3264,20 +3629,25 @@ export function flattenPdpForBatch(pdp, siteConfig) {
     offers.partner_code,
     offers.partnerCode,
   );
+  const rowCurrency = pdp.currency || offers.currency || siteConfig?.currency || null;
+  const rowEffectivePrice = offers.effectivePrice ?? offers.salePrice ?? offers.price ?? null;
   const row = {
     sku,
     site: pdp.site || siteConfig?.site || null,
-    currency: pdp.currency || offers.currency || siteConfig?.currency || null,
+    currency: rowCurrency,
     data_source: pdp.dataSource || null,
     brand: pdp.brand ?? null,
     brand_code: pdp.brandCode ?? null,
+    brand_canonical: null,
+    brand_source: null,
     name,
     model: pdp.model ?? null,
     color: pdp.color ?? null,
     category_code: pdp.categoryCode ?? null,
     price: offers.price ?? null,
     sale_price: offers.salePrice ?? null,
-    effective_price: offers.effectivePrice ?? offers.salePrice ?? offers.price ?? null,
+    effective_price: rowEffectivePrice,
+    price_display: formatPriceDisplay(rowEffectivePrice, rowCurrency),
     stock: offers.stock ?? null,
     seller_name: offers.seller ?? primaryStoreName ?? null,
     store_name: primaryStoreName,
@@ -3339,42 +3709,83 @@ export function flattenPdpForBatch(pdp, siteConfig) {
     lowest_price_window: pdp.lowestPriceWindow ?? null,
     nudges_structured: Array.isArray(pdp.nudgesStructured) ? pdp.nudgesStructured : null,
   };
+  applyCanonicalBrands([row]);
+  const rowWarnings = detectDataQualityWarnings(row);
+  row.data_quality_warnings = rowWarnings;
+  row.data_quality_warning_codes = rowWarnings.length
+    ? rowWarnings.map((warning) => warning.code).join(';')
+    : null;
+  row.data_quality_warning_count = rowWarnings.length;
   const specRows = Object.entries(specifications).map(([specName, specValue]) => ({
     sku,
     name,
     spec_name: specName,
     spec_value: specValue,
   }));
-  const offerRows = allOffers.map((offer) => ({
-    sku,
-    name,
-    offer_code: offer.offer_code ?? null,
-    store_name: offer.store_name ?? null,
-    partner_code: offer.partner_code ?? null,
-    price: offer.price ?? null,
-    sale_price: offer.sale_price ?? null,
-    effective_price: offer.effective_price ?? offer.sale_price ?? offer.price ?? null,
-    stock: offer.stock ?? null,
-    is_express: Boolean(offer.is_express),
-    fulfillment_type: offer.fulfillment_type ?? null,
-    delivery_eta: offer.delivery_eta ?? null,
-    fulfillment_flags: Array.isArray(offer.fulfillment_flags) ? offer.fulfillment_flags : [],
-    is_fbn: Boolean(offer.is_fbn),
-    is_global: Boolean(offer.is_global),
-    is_longhaul: Boolean(offer.is_longhaul),
-    is_marketplace: Boolean(offer.is_marketplace),
-    is_cross_border_official: Boolean(offer.is_cross_border_official),
-    fulfillment_channel: offer.fulfillment_channel ?? null,
-    fulfillment_channel_note: offer.fulfillment_channel_note ?? null,
-    delivery_eta_text: offer.delivery_eta_text ?? offer.delivery_eta ?? null,
-    estimated_delivery_date: offer.estimated_delivery_date ?? null,
-    estimated_delivery_date_iso: offer.estimated_delivery_date_iso ?? null,
-    delivery_days_estimate: offer.delivery_days_estimate ?? null,
-    offer_badges: Array.isArray(offer.offer_badges) ? offer.offer_badges : [],
-    seller_rating: offer.seller_rating ?? null,
-    seller_rating_count: offer.seller_rating_count ?? null,
-  }));
+  const offerRows = allOffers.map((offer) => {
+    const offerEffectivePrice =
+      offer.effective_price ?? offer.sale_price ?? offer.price ?? null;
+    return {
+      sku,
+      name,
+      offer_code: offer.offer_code ?? null,
+      store_name: offer.store_name ?? null,
+      partner_code: offer.partner_code ?? null,
+      price: offer.price ?? null,
+      sale_price: offer.sale_price ?? null,
+      effective_price: offerEffectivePrice,
+      price_display: formatPriceDisplay(offerEffectivePrice, rowCurrency),
+      stock: offer.stock ?? null,
+      is_express: Boolean(offer.is_express),
+      fulfillment_type: offer.fulfillment_type ?? null,
+      delivery_eta: offer.delivery_eta ?? null,
+      fulfillment_flags: Array.isArray(offer.fulfillment_flags) ? offer.fulfillment_flags : [],
+      is_fbn: Boolean(offer.is_fbn),
+      is_global: Boolean(offer.is_global),
+      is_longhaul: Boolean(offer.is_longhaul),
+      is_marketplace: Boolean(offer.is_marketplace),
+      is_cross_border_official: Boolean(offer.is_cross_border_official),
+      fulfillment_channel: offer.fulfillment_channel ?? null,
+      fulfillment_channel_note: offer.fulfillment_channel_note ?? null,
+      delivery_eta_text: offer.delivery_eta_text ?? offer.delivery_eta ?? null,
+      estimated_delivery_date: offer.estimated_delivery_date ?? null,
+      estimated_delivery_date_iso: offer.estimated_delivery_date_iso ?? null,
+      delivery_days_estimate: offer.delivery_days_estimate ?? null,
+      offer_badges: Array.isArray(offer.offer_badges) ? offer.offer_badges : [],
+      seller_rating: offer.seller_rating ?? null,
+      seller_rating_count: offer.seller_rating_count ?? null,
+    };
+  });
   return { row, specRows, offerRows };
+}
+
+function refreshRowDataQuality(row) {
+  if (!row || typeof row !== 'object') return [];
+  const warnings = detectDataQualityWarnings(row);
+  row.data_quality_warnings = warnings;
+  row.data_quality_warning_codes = warnings.length
+    ? warnings.map((warning) => warning.code).join(';')
+    : null;
+  row.data_quality_warning_count = warnings.length;
+  return warnings;
+}
+
+function summarizeDataQuality(rows) {
+  const byCode = {};
+  let totalWarnings = 0;
+  let rowsWithWarnings = 0;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const warnings = Array.isArray(row?.data_quality_warnings)
+      ? row.data_quality_warnings
+      : [];
+    if (warnings.length) rowsWithWarnings += 1;
+    totalWarnings += warnings.length;
+    for (const warning of warnings) {
+      const code = warning?.code || 'unknown';
+      byCode[code] = (byCode[code] || 0) + 1;
+    }
+  }
+  return { rowsWithWarnings, totalWarnings, byCode };
 }
 
 export async function fetchPdpBatch(
@@ -3387,6 +3798,8 @@ export async function fetchPdpBatch(
     withCarousels = false,
     checkpointPath,
     resume = true,
+    brandAliases,
+    onProgress,
   } = {},
 ) {
   if (!['auto', 'api', 'ssr'].includes(mode)) {
@@ -3395,6 +3808,7 @@ export async function fetchPdpBatch(
       `Invalid PDP mode "${mode}". Use auto, api, or ssr.`,
     );
   }
+  const parsedAliases = parseBrandAliasesInput(brandAliases);
   const siteConfig = resolveSite(site);
   const requested = [];
   const seenRequested = new Set();
@@ -3453,6 +3867,7 @@ export async function fetchPdpBatch(
   let succeededCount = 0;
   let failedCount = 0;
   let checkpointReady = false;
+  const startedAt = Date.now();
   const appendCheckpoint = async (entry) => {
     if (!checkpointPath) return;
     if (!checkpointReady) {
@@ -3488,6 +3903,17 @@ export async function fetchPdpBatch(
         }
       }
       if (Array.isArray(previous.offerRows)) offerRows.push(...previous.offerRows);
+      emitProgress(onProgress, {
+        stage: 'pdp_batch',
+        completed: index + 1,
+        total: requested.length,
+        succeeded: succeededCount,
+        resumed: resumedCount,
+        failed: failedCount,
+        sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `resumed ${sku}`,
+      });
       continue;
     }
     fetchedCount += 1;
@@ -3511,8 +3937,21 @@ export async function fetchPdpBatch(
         specRows: flattened.specRows,
         offerRows: flattened.offerRows,
       });
+      emitProgress(onProgress, {
+        stage: 'pdp_batch',
+        completed: index + 1,
+        total: requested.length,
+        succeeded: succeededCount,
+        resumed: resumedCount,
+        failed: failedCount,
+        sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `fetched ${sku}`,
+      });
     } catch (err) {
       if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
+        applyCanonicalBrands(rows, { brandAliases: parsedAliases });
+        for (const row of rows) refreshRowDataQuality(row);
         const remainingSkus = requested.slice(index);
         const partialResult = {
           stoppedByWaf: true,
@@ -3523,6 +3962,7 @@ export async function fetchPdpBatch(
           specRows,
           offerRows,
           errors,
+          dataQualitySummary: summarizeDataQuality(rows),
           checkpointPath: checkpointPath || null,
           totalRequested: requested.length,
           fetchedCount,
@@ -3555,9 +3995,23 @@ export async function fetchPdpBatch(
       } catch {
         // best-effort checkpointing of failures
       }
+      emitProgress(onProgress, {
+        stage: 'pdp_batch',
+        completed: index + 1,
+        total: requested.length,
+        succeeded: succeededCount,
+        resumed: resumedCount,
+        failed: failedCount,
+        sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `failed ${sku}: ${errorMessage}`,
+      });
     }
   }
 
+  applyCanonicalBrands(rows, { brandAliases: parsedAliases });
+  for (const row of rows) refreshRowDataQuality(row);
+  const dataQualitySummary = summarizeDataQuality(rows);
   return {
     site: siteConfig.site,
     currency: siteConfig.currency,
@@ -3572,6 +4026,7 @@ export async function fetchPdpBatch(
     specRows,
     offerRows,
     errors,
+    dataQualitySummary,
   };
 }
 
@@ -4761,6 +5216,7 @@ export async function fetchReviewsBatch(
     withEarliest = false,
     checkpointPath,
     resume = true,
+    onProgress,
   } = {},
 ) {
   const normalizedMode = normalizeReviewMode(mode);
@@ -4820,6 +5276,7 @@ export async function fetchReviewsBatch(
   let succeededCount = 0;
   let failedCount = 0;
   let checkpointReady = false;
+  const startedAt = Date.now();
   const appendCheckpoint = async (entry) => {
     if (!checkpointPath) return;
     if (!checkpointReady) {
@@ -4835,6 +5292,17 @@ export async function fetchReviewsBatch(
       resumedCount += 1;
       if (previous.summaryRow) summaryRows.push(previous.summaryRow);
       if (Array.isArray(previous.reviewRows)) reviewRows.push(...previous.reviewRows);
+      emitProgress(onProgress, {
+        stage: 'reviews_batch',
+        completed: index + 1,
+        total: requested.length,
+        succeeded: succeededCount,
+        resumed: resumedCount,
+        failed: failedCount,
+        sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `resumed ${sku}`,
+      });
       continue;
     }
     fetchedCount += 1;
@@ -4870,6 +5338,17 @@ export async function fetchReviewsBatch(
         summaryRow: flattened.summaryRow,
         reviewRows: flattened.reviewRows,
         error: null,
+      });
+      emitProgress(onProgress, {
+        stage: 'reviews_batch',
+        completed: index + 1,
+        total: requested.length,
+        succeeded: succeededCount,
+        resumed: resumedCount,
+        failed: failedCount,
+        sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `fetched ${sku}`,
       });
     } catch (err) {
       if (err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED) {
@@ -4922,6 +5401,17 @@ export async function fetchReviewsBatch(
       } catch {
         // best-effort checkpointing of failures
       }
+      emitProgress(onProgress, {
+        stage: 'reviews_batch',
+        completed: index + 1,
+        total: requested.length,
+        succeeded: succeededCount,
+        resumed: resumedCount,
+        failed: failedCount,
+        sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `failed ${sku}: ${errorMessage}`,
+      });
     }
   }
   return {

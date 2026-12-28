@@ -1,6 +1,6 @@
 # Noon 多站电商调研工具包（CLI + MCP + Skill + SQLite）
 
-Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.6.0**，新增履约与配送时效信号 `parseEstimatedDeliveryDate` / `classifyFulfillmentChannel`（`fulfillment_flags` / `is_fbn` / `is_global` / `is_longhaul` / `is_marketplace` / `is_cross_border_official` / `fulfillment_channel` / `delivery_eta_text` / `estimated_delivery_date_iso` / `delivery_days_estimate` / `offer_badges` / `store_name` / `partner_code`），以及评论最早/最晚日期与 `withEarliest`（CLI `--with-earliest`）1 跳末页抓取、`earliest_review_date` 与 241/72/12/11 评论口径解释；并保留 v1.5.0 的 `noon reviews` 双模式 `full` / `images`（TanStack Router `reviewLoaderData` 全量评论 vs trust-api 图片评论）、`grouped=true/false` 变体评论口径与 `variantBreakdown` 归因、`noon reviews --batch` / `noon_reviews_batch` 断点续跑批量评论、零 Chrome 的 `noon fx` / `noon_fx` 汇率查询（中行 WHPJ + jsDelivr 回退），MCP 共 **19** 个工具；并保留 v1.4.0 的 PDP `--batch` 全字段对齐、类目 `--pages 1..50` + `--start-page` 深翻页、`--exact-title` 词边界过滤、MCP `facetSummary` 内联精简、`bestPriceWithOffers.stackable: false`、`bsrCoveragePct` / `ratedCoveragePct` 以及 Noon CDN 图片下载器 `noon images` / `noon_download_images`）。一套 `src/core/` 引擎同时驱动：
+Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研工具包（**v1.7.0**，新增 5 项 100% 通用能力：可选 PDP 回填 `--enrich-pdp` / `enrichPdp`（`enrichmentSummary`）、官方属性 facet `--facet <code>=<value>` / `facets`、长任务进度（CLI stderr + MCP `notifications/progress`）、统一 `price_display` 与 `--brand-aliases` / `brandAliases` 品牌别名归一、通用 `detectDataQualityWarnings`（`data_quality_warnings`）与 `market-summary.priceOutliers`；同时补充平台硬限制与 `longhaul` 业务判断口径；并保留 v1.6.0 的履约/配送时效信号 `parseEstimatedDeliveryDate` / `classifyFulfillmentChannel`（`fulfillment_flags` / `is_fbn` / `is_global` / `is_longhaul` / `is_marketplace` / `is_cross_border_official` / `fulfillment_channel` / `delivery_eta_text` / `estimated_delivery_date_iso` / `delivery_days_estimate` / `offer_badges` / `store_name` / `partner_code`）、评论最早/最晚日期与 `withEarliest`（CLI `--with-earliest`）1 跳末页抓取、`earliest_review_date` 与 241/72/12/11 评论口径解释；并保留 v1.5.0 的 `noon reviews` 双模式 `full` / `images`（TanStack Router `reviewLoaderData` 全量评论 vs trust-api 图片评论）、`grouped=true/false` 变体评论口径与 `variantBreakdown` 归因、`noon reviews --batch` / `noon_reviews_batch` 断点续跑批量评论、零 Chrome 的 `noon fx` / `noon_fx` 汇率查询（中行 WHPJ + jsDelivr 回退），MCP 共 **19** 个工具；并保留 v1.4.0 的 PDP `--batch` 全字段对齐、类目 `--pages 1..50` + `--start-page` 深翻页、`--exact-title` 词边界过滤、MCP `facetSummary` 内联精简、`bestPriceWithOffers.stackable: false`、`bsrCoveragePct` / `ratedCoveragePct` 以及 Noon CDN 图片下载器 `noon images` / `noon_download_images`）。一套 `src/core/` 引擎同时驱动：
 
 - **`noon` CLI**：统一 JSON 响应信封，支持 JSON / UTF-8 BOM CSV / ExcelJS XLSX 导出与大结果落盘。
 - **`noon-mcp` 薄层 stdio MCP Server**：基于官方 `@modelcontextprotocol/sdk` + `zod`，`stdout` 100% 纯净用于 JSON-RPC 帧通信。
@@ -13,6 +13,19 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 > - 内置专用隔离 Chrome（配置目录 `<NOON_HOME>/chrome-profile`，端口 **`9333`**），绝不读取或触碰用户主 Chrome 的 `Cookies` / `Login Data`。
 > - 所有落盘/日志/SQLite 元数据均经 `src/sanitize.mjs` 内存级脱敏。
 > - `src/core/*` 与 `src/cdp-client.mjs` 严禁 `console.log()`，保证 MCP `stdout` 零污染。
+
+## v1.7.0 新能力（PDP 回填 / 官方 facet / 进度 / 价格展示与品牌别名 / 数据质量与离群点）
+
+- **可选 PDP 回填（`--enrich-pdp` / MCP `enrichPdp`）**：`category` / `search` / `market-summary` / `new-winners` / `snapshot save` 支持在去广告、去重、标题/精确标题过滤之后、**本地排序（`--rank-by` / `--top`）之前**按 SKU 顺序调用 v3 PDP API 回填缺失的 `brand` / `brand_code` / `rating_value` / `rating_count` / `best_seller_rank` / `bsr_numeric` / `bsr_category` / `image_url` / `seller_name` 及履约配送字段（`fulfillment_channel` / `fulfillment_flags` / `is_fbn` / `is_global` / `is_longhaul` / `is_marketplace` / `is_cross_border_official` / `delivery_eta_text` / `estimated_delivery_date` / `estimated_delivery_date_iso` / `delivery_days_estimate` / `store_name` / `partner_code` / `best_price_with_offers` / `best_price_coupon_code`）。`--enrich-pdp-limit 1..200`（默认 50，非法值在抓取前抛 `INVALID_ARGS`）；默认只补缺失品牌或 `rating_count` 的行，`--enrich-pdp-all`（MCP `enrichPdpMissingOnly: false`）补全部有 SKU 的行；单行非 WAF 失败记录到 `errors` 并继续，**遇 WAF 0 重试立即中止（包括回填循环内）**；结果与 `meta` 返回 `enrichmentSummary`（`enabled` / `missingOnly` / `limit` / `candidates` / `attempted` / `enriched` / `skipped` / `failed` / `capped` / `errors`），`filters` 记录 `enrichPdp` / `enrichPdpLimit` / `enrichPdpMissingOnly`，回填行带 `pdp_enriched` 与 `data_quality_warnings`。
+- **官方属性 facet 过滤（`--facet <code>=<value>` / MCP `facets`）**：纯函数 `parseFacetFilters` 支持字符串 `"hdd_storage_capacity=1_tb,2_tb"`、可重复 CLI 数组 `--facet code=value`、或 MCP 对象 `{ code: string | string[] }`；校验 code 匹配 `/^[a-z0-9][a-z0-9_-]*$/i`、值非空并去重，非法输入在抓取前抛 `INVALID_ARGS`。`buildCatalogApiUrl` 输出 `f[<code>][]=<value>`，`collectCatalog` 将解析结果写入 `filters.facets`。
+- **长任务进度（CLI stderr + MCP `notifications/progress`）**：`emitProgress` 安全吞掉同步异常与 rejected promise，进度回调永不破坏抓取。`pdp --batch`（`stage: "pdp_batch"`）、`reviews --batch`（`stage: "reviews_batch"`）、`images`（`stage: "images"`）、`category`/`search` 启用 `--enrich-pdp` 时（`stage: "enrich_pdp"`）逐步发送 `{ stage, completed, total, succeeded, resumed, failed, sku, elapsedMs, message }`。CLI 通过 `createCliProgressReporter` 只写 **`process.stderr`**（`[noon <label>] completed/total ok=... resumed=... failed=... sku=... (x.xs)`），`stdout` 保持 100% 纯 JSON；MCP 在客户端提供 `progressToken` 时通过 `createMcpProgressReporter` 发送 `notifications/progress`。`--quiet` 可关闭 CLI 进度行。
+- **统一 `price_display`、品牌别名与跨批次品牌归一**：导出纯函数 `formatPriceDisplay(amount, currency)`（如 `"AED 325.15"`、`"SAR 199.00"`，无币种时返回两位小数字符串），覆盖 `SLIM_PRODUCT_COLUMNS`（紧跟 `effective_price`）、`normalizeCatalogHit`、`normalizeApiOffer`、PDP API/SSR `offers`（`priceDisplay` + `price_display`）以及 `flattenPdpForBatch` 的 `Products` / `Offers` 行。导出 `normalizeBrandAliases`（纯函数、不引入 `fs`）与 `parseBrandAliasesInput`（支持对象、JSON 字符串或 JSON 文件路径，错误统一 `INVALID_ARGS`）；`--brand-aliases <json-or-file>`（MCP `brandAliases`）优先按原始 `brand`（小写）再按 `brand_code` 匹配，命中时仅设置 `brand_canonical` 与 `brand_source: "brand_alias"`，**绝不改动原始 `brand` / `brand_code`**；`applyCanonicalBrands` 同时跨全部行做大小写折叠（`Somnambulist` + `SomnAmbulist`、`crucial` + `Crucial` 合并），`fetchPdpBatch` 在返回前及 WAF 中止时对已完成 + 断点续跑的全部行重新归一。
+- **通用数据质量告警（`detectDataQualityWarnings`）与 `priceOutliers`**：导出纯函数 `detectDataQualityWarnings(record)`（绝不修改输入），输出 `{ code, severity, field, message, details }[]`：`generic_brand_verify_image`（info，`brand_source === "generic"` 或 `brand` / `brand_code` 为 `generic`）、`spec_unit_conversion_diff`（info，容量类规格与标题差异 1%–5%，如 `1 TB` vs `1024 GB` / `500 GB` vs `512 GB`）、`spec_capacity_mismatch`（warn，差异 ≥ 2 倍）；解析时忽略传输/频率单位（`/s` / `ps` / `bps` / `hz` / `rpm`），对多值标题（如 `16GB RAM 1TB SSD`）和多值规格任一近邻匹配即跳过，**不会对 `16GB RAM 1TB SSD` 或 `500MB/s` 产生误报**。单 PDP 输出 `dataQualityWarnings`，批量 PDP 行输出 `data_quality_warnings` / `data_quality_warning_codes` / `data_quality_warning_count` 与顶层 `dataQualitySummary: { rowsWithWarnings, totalWarnings, byCode }`，并在品牌别名归一后刷新。`market-summary` 新增 `priceOutliers`：当有效价格 >= 5 个且中位数 > 0 时，以中位数 0.25x / 4x 为低/高阈值，输出 `{ median, lowThreshold, highThreshold, count, items }`（按偏离中位数程度降序、按 SKU 决胜、最多 20 条，含 `price_display`、`ratioToMedian`、`direction`），否则返回空 items；不修改价格或分位数。
+- **平台硬限制（Platform Hard Limits）**：
+  1. `ratingsByVariant`（按变体拆分的纯星级评分数）即使传 `review_grouped=0` 也不会由 Noon 暴露；`star_5_comments..star_1_comments` 严格只统计**文字评论数**，不含纯星级评分。不要臆造或把文字评论数当作星级总数。
+  2. 目录列表命中不含 `category_code`（`category_code` 只可能来自 PDP/详情）；请用官方 `--facet <code>=<value>` 配合 `--exact-title` / `--title-include` / `--title-exclude` 精确圈定目标品类/容量。
+  3. `earliest_review_date` 严格是**该链接的最早评论时间**（listing-date proxy，非 Noon 官方上架/创建日期；`grouped=false` 为当前 SKU 变体，`grouped=true` 为商品家族链接）。
+- **`longhaul` 业务判断指南**：`is_global: true` 且 `is_cross_border_official: true` → 官方跨境（`noon Global`）；`is_fbn: true` 或本地 `marketplace` → 本地履约；`is_longhaul: true`（Noon 提示 *"Sourced by the seller after you order, so delivery takes longer than usual"*，`is_global: false`、`is_cross_border_official: false`）→ 延长采购/备货周期，**并非 Noon 官方跨境标签**，需由业务/分析人员结合 `delivery_days_estimate` 与 `delivery_eta_text` 自行判断归类。
 
 ## v1.6.0 新能力（履约/配送信号与评论最早日期代理）
 
@@ -77,12 +90,13 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 1. **检查运行环境（注意多版本 Node）**
    - 检查默认 `node -v`，以及系统常见路径（如 Windows `C:\Program Files\nodejs\node.exe`）是否存在更高版本的 Node；要求 Node.js `>= 22.5.0`（推荐优先使用 Node 24 LTS 的绝对路径，可避免 Node 22 下 `node:sqlite` 的 `ExperimentalWarning`）。若版本不足请先提示我升级。
    - 检查本机是否已安装 Google Chrome。
+   - **PATH 自检（第 2 步 `npm link` 后立即执行）**：Windows 运行 `where noon`，macOS/Linux 运行 `which noon`，并执行 `noon --version` 确认输出 `1.7.0`；若 `which noon` / `where noon` 找不到命令，先重试 `npm link`，否则记录并使用回退命令 `node <toolkit-dir>/bin/noon.mjs`。
 
 2. **拉取仓库、安装依赖、跑单测并注册命令**
    - `git clone https://github.com/KING-RENAISSANCE/noon-research-toolkit.git` 到合适目录（如 `~/noon-research-toolkit`）并进入目录（若目录已存在则 `git pull` 更新到最新）。
    - 执行 `npm install`（沿用本机现有网络环境，无需额外配置代理）。
    - 执行 `npm test`，确认全部离线单元测试通过（0 fail）。
-   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --help` 确认输出合法 JSON 且包含 `noon images`、`--start-page`、`--exact-title`、`noon reviews --mode full|images`、`noon reviews --batch`、`--with-earliest`、`noon fx`、`fulfillment_channel`（v1.6.0，MCP 共 19 个工具；若 `noon` 不在 PATH，先 `where noon` / `which noon` 检查 `npm link`，或直接运行 `node <toolkit-dir>/bin/noon.mjs ...`）。
+   - 执行 `npm link` 注册全局命令 `noon` 和 `noon-mcp`；Windows 下若因先前链接残留报 `EEXIST`，先删掉 `%APPDATA%\npm\` 下旧的 `noon` / `noon.cmd` / `noon.ps1` / `noon-mcp` / `noon-mcp.cmd` / `noon-mcp.ps1` 后再重跑 `npm link`。运行 `noon --version` 确认 `1.7.0`，并运行 `noon --help` 确认输出合法 JSON 且包含 `noon images`、`--start-page`、`--exact-title`、`--enrich-pdp`、`--enrich-pdp-limit`、`--enrich-pdp-all`、`--facet`、`--brand-aliases`、`noon reviews --mode full|images`、`noon reviews --batch`、`--with-earliest`、`noon fx`、`fulfillment_channel`（v1.7.0，MCP 共 19 个工具；若 `noon` 不在 PATH，先 `where noon` / `which noon` 检查 `npm link`，或直接运行 `node <toolkit-dir>/bin/noon.mjs ...`）。
 
 3. **仅针对本机实际已安装的 Agent 客户端接入 Skill / MCP（未安装的客户端一律跳过，严禁为不存在的软件创建配置目录！）**
    - **先探测**：只检查以下目录是否已存在，不存在则跳过并说明“未安装，已跳过”：
@@ -104,8 +118,8 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
 
 5. **验收回报 & 输出「防呆上手卡片」（重要：让非技术用户装完立刻会用）**
    安装与自检完成后，**不要只丢一堆技术路径**，请用通俗易懂的中文分两部分回复我：
-   - **第一部分（安装状态 + 我现在要不要点什么）**：
-     - 一行汇报：安装目录、Node 版本、`npm test` 结果、已接入的客户端与隔离 Chrome `9333` 状态。
+    - **第一部分（安装状态 + 我现在要不要点什么）**：
+      - 一行汇报：安装目录、Node 版本、`npm test` 结果、已接入的客户端与隔离 Chrome `9333` 状态。**必须同时汇报 `noon --version` 状态与 `where noon` / `which noon` PATH 检查结果；如果全局 `noon` 不可用，必须明确打印回退命令 `node <toolkit-dir>/bin/noon.mjs`。**
      - **防呆提醒**：如果我用的是 **WorkBuddy**，加粗提醒我先**完全退出并重启 WorkBuddy**，再到主界面 **「MCP 服务管理」→「我的 MCP」** 对 `noon-research` 点一次 **「信任」**；如果是 Cursor / Claude Desktop 提醒重启一次；如果已全部就绪则直接告诉我「无需额外操作，现在就可以直接提问」。
    - **第二部分（接下来怎么用——直接给我 5 条可复制的大白话提问模板）**：
      - 参照仓库 `README.md` 的「安装完成后怎么用」，把下面 5 类场景整理成我可以直接复制改词发给你的提问示例：
@@ -114,7 +128,7 @@ Noon 阿联酋 / 沙特 / 埃及多站本地优先（Local-First）市场调研�
        3. **阿联酋 / 沙特 / 埃及三站跨国对比**（类目或关键词均可）
        4. **扒竞品评论与差评痛点（VOC）**（强调：直接贴 SKU 或商品链接，自带阿语→英语翻译 + AI 摘要）
        5. **长期盯盘（快照存档 + 跨天对比降价/涨榜/换卖家）**（支持 `snapshot save --query "关键词"` 关键词快照，与类目快照隔离；同日重复采集可用 `snapshot save --replace-today`，`snapshot diff` 会提示 `comparable` / `comparabilityWarnings`）
-     - 另可提示：如需批量下载商品图片并生成带缩略图 Excel，可直接说「用 noon-research 下载这些商品的图片并生成缩略图表格」（`noon images` / `noon_download_images` + `--embed-xlsx`，不需要启动 Chrome；类目翻页支持 `pages: 1..50` 与 `startPage`，精确标题用 `exactTitle`，MCP 内联 facet 用 `facetSummary`，券后价 `stackable: false`）；评论支持 `noon reviews --mode full|images`、`--no-grouped`、`--page`/`--pages 1..20`/`--all-pages`、`--with-earliest`（`withEarliest`，1 跳末页；**上架时间说明：Noon 无官方上架日期字段，`earliest_review_date` 严格为该链接的最早评论时间代理**；241/72/12/11 四级评论口径不同）与批量 `noon reviews --batch` / `noon_reviews_batch`（3 表 XLSX `Summary`/`Reviews`/`Meta`，摘要行含 `earliest_review_date`）；PDP 输出履约信号 `fulfillment_flags` / `is_fbn` / `is_global` / `is_longhaul` / `is_marketplace` / `is_cross_border_official` / `fulfillment_channel` / `delivery_eta_text` / `estimated_delivery_date_iso` / `delivery_days_estimate` / `offer_badges`；查汇率可用零 Chrome 的 `noon fx AED/CNY` / `noon_fx`（中行 WHPJ，未挂牌币种自动回退 jsDelivr）。
+     - 另可提示：如需批量下载商品图片并生成带缩略图 Excel，可直接说「用 noon-research 下载这些商品的图片并生成缩略图表格」（`noon images` / `noon_download_images` + `--embed-xlsx`，不需要启动 Chrome；类目翻页支持 `pages: 1..50` 与 `startPage`，精确标题用 `exactTitle`，MCP 内联 facet 用 `facetSummary`，券后价 `stackable: false`）；v1.7.0 新增 `--enrich-pdp`（可选 PDP 回填，`--enrich-pdp-limit 1..200`、`--enrich-pdp-all`、`enrichmentSummary`）、官方属性 `--facet <code>=<value>` / MCP `facets`、长任务进度（CLI stderr / MCP `notifications/progress`）、`price_display`、`--brand-aliases` / `brandAliases`（不改原始 `brand`）、`data_quality_warnings` / `detectDataQualityWarnings` 与 `market-summary.priceOutliers`；平台硬限制：`ratingsByVariant` 不对外暴露，`star_5_comments..star_1_comments` 仅统计文字评论，目录列表无 `category_code`（用 `--facet` + `--exact-title` / `--title-include` / `--title-exclude`），`earliest_review_date` 严格为**该链接的最早评论时间**；`longhaul`（*"Sourced by the seller after you order, so delivery takes longer than usual"*）仅 `is_longhaul: true`、`is_global: false`、`is_cross_border_official: false`，业务上结合 `delivery_days_estimate` 与 `delivery_eta_text` 判断；评论支持 `noon reviews --mode full|images`、`--no-grouped`、`--page`/`--pages 1..20`/`--all-pages`、`--with-earliest`（`withEarliest`，1 跳末页；**上架时间说明：Noon 无官方上架日期字段，`earliest_review_date` 严格为该链接的最早评论时间代理**；241/72/12/11 四级评论口径不同）与批量 `noon reviews --batch` / `noon_reviews_batch`（3 表 XLSX `Summary`/`Reviews`/`Meta`，摘要行含 `earliest_review_date`）；PDP 输出履约信号 `fulfillment_flags` / `is_fbn` / `is_global` / `is_longhaul` / `is_marketplace` / `is_cross_border_official` / `fulfillment_channel` / `delivery_eta_text` / `estimated_delivery_date_iso` / `delivery_days_estimate` / `offer_badges`；查汇率可用零 Chrome 的 `noon fx AED/CNY` / `noon_fx`（中行 WHPJ，未挂牌币种自动回退 jsDelivr）。
      - 最后用 3 句防呆提示收尾：① 提问时带上「用 noon-research」或直接贴 Noon 链接最稳；② 专用 Chrome 窗口（独立于主浏览器）如果不小心关了，直接让你「启动 noon 专用浏览器」即可；③ 以后想更新工具，直接让你去仓库目录 `git pull` 并跑 `npm test`。
 ````
 
@@ -198,7 +212,9 @@ noon categories --site uae-en --query storage
 # 类目列表采集（默认 fulfillment=all 不限渠道；支持多页与去广告去重）
 noon category data-storage --site uae-en --pages 2 --exclude-ads --dedupe --format xlsx --out exports/storage-uae.xlsx
 noon category data-storage --site uae-en --pages 2 --start-page 11 --exact-title "msata|ngff" --out exports/storage-deep.json
+noon category data-storage --site uae-en --facet hdd_storage_capacity=1_tb,2_tb --enrich-pdp --enrich-pdp-limit 20 --rank-by rating_count --top 20
 noon search ssd --site uae-en --pages 2 --keep-offers --rank-by rating_count --top 20
+noon pdp --batch exports/skus.txt --site uae-en --brand-aliases exports/brand-aliases.json --out exports/pdp-batch.xlsx
 
 # 三站对比（自动切换站点上下文与币种 AED / SAR / EGP）
 noon category data-storage --site saudi-en --fulfillment all --pages 1
@@ -239,7 +255,7 @@ noon snapshot list --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 noon snapshot diff --query "SATA SSD" --site uae-en --db exports/noon.sqlite
 ```
 
-筛选参数：`--fulfillment all|rocket|express|global`、`--sort popularity|price_asc|price_desc`、`--new-arrivals 7_days|30_days|60_days`、`--price-drop 7_days|30_days|365_days`、`--brand <brand>`、`--partner <seller>`、`--title-include <regex>`、`--title-exclude <regex>`（大小写不敏感，作用于商品标题 `name`）。
+筛选参数：`--fulfillment all|rocket|express|global`、`--sort popularity|price_asc|price_desc`、`--new-arrivals 7_days|30_days|60_days`、`--price-drop 7_days|30_days|365_days`、`--brand <brand>`、`--partner <seller>`、`--title-include <regex>`、`--title-exclude <regex>`（大小写不敏感，作用于商品标题 `name`）、`--facet <code>=<value>`（可重复，官方属性 facet）、`--brand-aliases <json-or-file>`、`--enrich-pdp` / `--enrich-pdp-limit 1..200` / `--enrich-pdp-all`。
 
 ## v1.1 关键词调研与关键语义（重要）
 

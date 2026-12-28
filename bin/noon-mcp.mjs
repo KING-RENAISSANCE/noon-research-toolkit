@@ -40,7 +40,7 @@ import { downloadProductImages } from '../src/core/image-downloader.mjs';
 import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.6.0';
+let VERSION = '1.7.0';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -160,6 +160,7 @@ function metaFor(command, result, args = {}, extra = {}) {
     sortsFetched: result?.sortsFetched ?? null,
     sharedReviewPoolGroupCount: result?.sharedReviewPoolGroupCount ?? null,
     sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
+    ...(result?.enrichmentSummary ? { enrichmentSummary: result.enrichmentSummary } : {}),
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
@@ -175,6 +176,34 @@ function metaFor(command, result, args = {}, extra = {}) {
     fetchedAdCount: result?.fetchedAdCount ?? null,
     fetchedAdSharePct: result?.fetchedAdSharePct ?? null,
     savedTo: extra.savedTo ?? null,
+  };
+}
+
+function createMcpProgressReporter(extra) {
+  const token = extra?._meta?.progressToken;
+  if (
+    token === undefined ||
+    token === null ||
+    typeof extra?.sendNotification !== 'function'
+  ) {
+    return null;
+  }
+  return (evt) => {
+    try {
+      Promise.resolve(
+        extra.sendNotification({
+          method: 'notifications/progress',
+          params: {
+            progressToken: token,
+            progress: Number(evt?.completed ?? 0),
+            ...(Number.isFinite(Number(evt?.total)) ? { total: Number(evt.total) } : {}),
+            ...(evt?.message ? { message: String(evt.message) } : {}),
+          },
+        }),
+      ).catch(() => {});
+    } catch {
+      // progress notifications must never break a tool call
+    }
   };
 }
 
@@ -332,6 +361,29 @@ const catalogShape = {
   top: z.coerce.number().int().min(1).optional().describe('Keep only the top N items after local ranking'),
   titleInclude: z.string().optional().describe('Case-insensitive regex filter: keep products whose name matches'),
   titleExclude: z.string().optional().describe('Case-insensitive regex filter: drop products whose name matches'),
+  facets: z
+    .record(z.string(), z.union([z.string(), z.array(z.string())]))
+    .optional()
+    .describe('Official Noon attribute facets, e.g. { "hdd_storage_capacity": "1_tb" } or ["code=value"]'),
+  brandAliases: z
+    .record(z.string(), z.string())
+    .optional()
+    .describe('Brand alias map ({ rawBrandOrCode: canonicalBrand }) applied without mutating raw brand fields'),
+  enrichPdp: z
+    .boolean()
+    .optional()
+    .describe('Backfill missing brand/rating/BSR/seller fields from the PDP API before ranking'),
+  enrichPdpLimit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('Maximum PDP backfill candidates (1..200, default 50)'),
+  enrichPdpMissingOnly: z
+    .boolean()
+    .optional()
+    .describe('Only enrich items missing brand or rating_count (default true)'),
   inlineLimit: z.coerce.number().int().min(1).max(MAX_INLINE_LIMIT).optional().describe('Max rows inline (default 20, max 50)'),
   outPath: z.string().optional().describe('Optional file path (.json/.csv/.xlsx) for full data'),
   format: z.enum(['json', 'csv', 'xlsx']).optional(),
@@ -358,6 +410,11 @@ function catalogOptions(args, extra = {}) {
     titleExclude: args.titleExclude,
     startPage: args.startPage,
     exactTitle: args.exactTitle,
+    facets: args.facets,
+    brandAliases: args.brandAliases,
+    enrichPdp: args.enrichPdp,
+    enrichPdpLimit: args.enrichPdpLimit,
+    enrichPdpMissingOnly: args.enrichPdpMissingOnly,
     ...extra,
   };
 }
@@ -470,10 +527,16 @@ server.registerTool(
       ...catalogShape,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('category', args, async () => {
       const session = await getSession();
-      const result = await fetchCategory(session, catalogOptions(args, { slugOrUrl: args.slugOrUrl }));
+      const result = await fetchCategory(
+        session,
+        catalogOptions(args, {
+          slugOrUrl: args.slugOrUrl,
+          onProgress: createMcpProgressReporter(extra),
+        }),
+      );
       const { data, savedTo } = await truncateListResult(result, 'items', args, 'category');
       return { data, metaExtra: { savedTo } };
     }),
@@ -488,10 +551,16 @@ server.registerTool(
       ...catalogShape,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('search', args, async () => {
       const session = await getSession();
-      const result = await fetchSearch(session, catalogOptions(args, { query: args.query }));
+      const result = await fetchSearch(
+        session,
+        catalogOptions(args, {
+          query: args.query,
+          onProgress: createMcpProgressReporter(extra),
+        }),
+      );
       const { data, savedTo } = await truncateListResult(result, 'items', args, 'search');
       return { data, metaExtra: { savedTo } };
     }),
@@ -553,6 +622,10 @@ server.registerTool(
       site: z.string().optional(),
       mode: z.enum(['api', 'ssr', 'auto']).optional().describe('PDP data source (default api)'),
       withCarousels: z.boolean().optional().describe('Fetch /pdp/carousels for each PDP (default false)'),
+      brandAliases: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe('Brand alias map applied cross-batch to brand_canonical/brand_source without mutating raw brand'),
       checkpointPath: z.string().optional().describe('NDJSON checkpoint path for resume'),
       resume: z.boolean().optional().describe('Resume from checkpointPath when present (default true)'),
       inlineLimit: catalogShape.inlineLimit,
@@ -560,7 +633,7 @@ server.registerTool(
       format: catalogShape.format,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('pdp batch', args, async () => {
       const session = await getSession();
       const inlineLimit = clampInlineLimit(args.inlineLimit);
@@ -617,6 +690,8 @@ server.registerTool(
           withCarousels: args.withCarousels ?? false,
           checkpointPath: args.checkpointPath,
           resume: args.resume,
+          brandAliases: args.brandAliases,
+          onProgress: createMcpProgressReporter(extra),
         });
       } catch (err) {
         const partial = err?.details?.partialResult;
@@ -673,7 +748,7 @@ server.registerTool(
       inlineLimit: catalogShape.inlineLimit,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('images', args, async () => {
       const result = await downloadProductImages({
         inputPath: args.inputPath,
@@ -684,6 +759,7 @@ server.registerTool(
         overwrite: Boolean(args.overwrite),
         allImages: Boolean(args.allImages),
         embedXlsxPath: args.embedXlsxPath,
+        onProgress: createMcpProgressReporter(extra),
       });
       const inlineLimit = clampInlineLimit(args.inlineLimit);
       const fullResults = Array.isArray(result.results) ? result.results : [];
@@ -777,7 +853,7 @@ server.registerTool(
       format: catalogShape.format,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('reviews batch', args, async () => {
       const session = await getSession();
       const inlineLimit = clampInlineLimit(args.inlineLimit);
@@ -843,6 +919,7 @@ server.registerTool(
           withEarliest: Boolean(args.withEarliest),
           checkpointPath: args.checkpointPath,
           resume: args.resume,
+          onProgress: createMcpProgressReporter(extra),
         });
       } catch (err) {
         const partial = err?.details?.partialResult;
@@ -928,7 +1005,7 @@ server.registerTool(
       ...catalogShape,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('market-summary', args, async () => {
       const session = await getSession();
       const target = parseCatalogTarget({
@@ -937,6 +1014,7 @@ server.registerTool(
         keyword: args.keyword,
       });
       const siteKey = args.site || target.inferredSite || undefined;
+      const progressReporter = createMcpProgressReporter(extra);
       const catalog =
         target.sourceType === 'search'
           ? await fetchSearch(
@@ -946,6 +1024,7 @@ server.registerTool(
                 query: target.query,
                 excludeAds: true,
                 dedupe: true,
+                onProgress: progressReporter,
               }),
             )
           : await fetchCategory(
@@ -955,6 +1034,7 @@ server.registerTool(
                 slugOrUrl: target.slug,
                 excludeAds: true,
                 dedupe: true,
+                onProgress: progressReporter,
               }),
             );
       const summary = computeMarketSummary(catalog);
@@ -978,6 +1058,7 @@ server.registerTool(
         ratedCoveragePct: catalog.ratedCoveragePct,
         startPage: catalog.startPage,
         endPage: catalog.endPage,
+        enrichmentSummary: catalog.enrichmentSummary ?? null,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -1003,7 +1084,7 @@ server.registerTool(
       ...catalogShape,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('new-winners', args, async () => {
       const session = await getSession();
       const target = parseCatalogTarget({
@@ -1013,6 +1094,7 @@ server.registerTool(
       });
       const siteKey = args.site || target.inferredSite || undefined;
       const windowName = args.window || '30_days';
+      const progressReporter = createMcpProgressReporter(extra);
       const catalog =
         target.sourceType === 'search'
           ? await fetchSearch(
@@ -1023,6 +1105,7 @@ server.registerTool(
                 excludeAds: true,
                 dedupe: true,
                 newArrivals: windowName,
+                onProgress: progressReporter,
               }),
             )
           : await fetchCategory(
@@ -1033,6 +1116,7 @@ server.registerTool(
                 excludeAds: true,
                 dedupe: true,
                 newArrivals: windowName,
+                onProgress: progressReporter,
               }),
             );
       const winners = findNewWinners(catalog, {
@@ -1056,6 +1140,7 @@ server.registerTool(
         ratedCoveragePct: catalog.ratedCoveragePct,
         startPage: catalog.startPage,
         endPage: catalog.endPage,
+        enrichmentSummary: catalog.enrichmentSummary ?? null,
       };
       const { data, savedTo } = await truncateListResult(result, 'winners', args, 'new-winners');
       return { data, metaExtra: { savedTo } };
@@ -1083,7 +1168,7 @@ server.registerTool(
       ...catalogShape,
     },
   },
-  async (args) =>
+  async (args, extra) =>
     toolHandler('snapshot save', args, async () => {
       const session = await getSession();
       const target = parseCatalogTarget({
@@ -1092,15 +1177,16 @@ server.registerTool(
         keyword: args.keyword,
       });
       const siteKey = args.site || target.inferredSite || undefined;
+      const progressReporter = createMcpProgressReporter(extra);
       const catalog =
         target.sourceType === 'search'
           ? await fetchSearch(
               session,
-              catalogOptions(args, { site: siteKey, query: target.query }),
+              catalogOptions(args, { site: siteKey, query: target.query, onProgress: progressReporter }),
             )
           : await fetchCategory(
               session,
-              catalogOptions(args, { site: siteKey, slugOrUrl: target.slug }),
+              catalogOptions(args, { site: siteKey, slugOrUrl: target.slug, onProgress: progressReporter }),
             );
       const store = new SnapshotStore(args.dbPath || args.db || defaultDbPath());
       try {
@@ -1144,6 +1230,7 @@ server.registerTool(
           endPage: catalog.endPage,
           rankBy: catalog.rankBy,
           top: catalog.top,
+          enrichmentSummary: catalog.enrichmentSummary ?? null,
           organicRawCount: catalog.organicRawCount,
           adSharePct: catalog.adSharePct,
           pagesCapped: catalog.pagesCapped,

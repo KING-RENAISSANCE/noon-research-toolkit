@@ -10,6 +10,18 @@ import ExcelJS from 'exceljs';
 
 import { ERROR_CODES, NoonToolError } from './errors.mjs';
 
+function emitProgress(onProgress, event) {
+  if (typeof onProgress !== 'function') return;
+  try {
+    const result = onProgress(event);
+    if (result && typeof result.then === 'function') {
+      result.catch(() => {});
+    }
+  } catch {
+    // progress callbacks must never break a download
+  }
+}
+
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const IMAGE_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -894,6 +906,7 @@ export async function downloadProductImages({
   embedXlsxPath = null,
   proxyUrl,
   fetcher,
+  onProgress,
 } = {}) {
   if (outDir === undefined || outDir === null || String(outDir).trim() === '') {
     throw new NoonToolError(
@@ -923,6 +936,10 @@ export async function downloadProductImages({
   const downloader = typeof fetcher === 'function' ? fetcher : fetchImageBuffer;
   const results = [];
   let lastDownloadAt = 0;
+  const startedAt = Date.now();
+  let downloadedCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
 
   for (const target of targets) {
     const baseName =
@@ -942,6 +959,18 @@ export async function downloadProductImages({
           bytes: existing.bytes,
           excelCompatible: formatInfo.excelCompatible,
           metaRow: target.metaRow,
+        });
+        skippedCount += 1;
+        emitProgress(onProgress, {
+          stage: 'images',
+          completed: results.length,
+          total: targets.length,
+          succeeded: downloadedCount,
+          resumed: skippedCount,
+          failed: failedCount,
+          sku: target.sku,
+          elapsedMs: Date.now() - startedAt,
+          message: `skipped_existing ${target.sku ?? ''}`.trim(),
         });
         continue;
       }
@@ -988,6 +1017,18 @@ export async function downloadProductImages({
         bytes: buffer.length,
         excelCompatible: Boolean(formatInfo.excelCompatible),
         metaRow: target.metaRow,
+      });
+      downloadedCount += 1;
+      emitProgress(onProgress, {
+        stage: 'images',
+        completed: results.length,
+        total: targets.length,
+        succeeded: downloadedCount,
+        resumed: skippedCount,
+        failed: failedCount,
+        sku: target.sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `downloaded ${target.sku ?? ''}`.trim(),
       });
     } catch (err) {
       if (isWafError(err)) {
@@ -1037,6 +1078,18 @@ export async function downloadProductImages({
         status: 'failed',
         error: err?.message || String(err),
         metaRow: target.metaRow,
+      });
+      failedCount += 1;
+      emitProgress(onProgress, {
+        stage: 'images',
+        completed: results.length,
+        total: targets.length,
+        succeeded: downloadedCount,
+        resumed: skippedCount,
+        failed: failedCount,
+        sku: target.sku,
+        elapsedMs: Date.now() - startedAt,
+        message: `failed ${target.sku ?? ''}: ${err?.message || String(err)}`.trim(),
       });
     }
   }
