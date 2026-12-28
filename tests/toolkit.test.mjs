@@ -40,6 +40,8 @@ import {
   parseBsrInfo,
   normalizeCatalogHit,
   extractBrandFacetMap,
+  extractAvailableFacets,
+  summarizePdpGroups,
   compileTitleRegex,
   buildCatalogApiUrl,
   DEFAULT_SWEEP_SORTS,
@@ -72,6 +74,7 @@ import {
   detectDataQualityWarnings,
   applyCanonicalBrands,
   annotateSharedReviewPools,
+  collapseSharedReviewPools,
   dedupeProducts,
   computeQuantiles,
   computeMarketSummary,
@@ -1212,7 +1215,7 @@ test('CLI subprocess: --help and snapshot list emit clean JSON envelopes on stdo
   assert.equal(version.code, 0);
   const versionEnvelope = JSON.parse(version.stdout);
   assert.equal(versionEnvelope.ok, true);
-  assert.equal(versionEnvelope.data.version, '1.7.0');
+  assert.equal(versionEnvelope.data.version, '1.7.1');
 
   const dir = await makeTempDir('cli-');
   const dbPath = path.join(dir, 'cli.sqlite');
@@ -1344,7 +1347,7 @@ test('Review Focus 1: real noon-mcp child process stdio JSON-RPC handshake, tool
   const init = byId.get(1);
   assert.ok(init && init.result, 'initialize response missing');
   assert.ok(init.result.serverInfo.name.includes('noon'));
-  assert.equal(init.result.serverInfo.version, '1.7.0');
+  assert.equal(init.result.serverInfo.version, '1.7.1');
 
   const list = byId.get(2);
   assert.ok(list && list.result, 'tools/list response missing');
@@ -1466,7 +1469,7 @@ test('plugin/skill/examples manifests: strict plugin.json keys, namespaced mcp c
   ]);
   assert.equal(plugin.name, 'noon-research');
   assert.equal(plugin.displayName, 'Noon Market Research');
-  assert.equal(plugin.version, '1.7.0');
+  assert.equal(plugin.version, '1.7.1');
   assert.ok(typeof plugin.description === 'string' && plugin.description.length > 10);
   assert.ok(Array.isArray(plugin.suggestedPrompts));
   assert.equal(plugin.suggestedPrompts.length, 3);
@@ -6571,7 +6574,7 @@ test('v1.5 CLI smoke: reviews --no-grouped/--mode/--page/--pages validation and 
   ]) {
     assert.ok(usage.includes(required), `help usage missing ${required}`);
   }
-  assert.equal(helpEnvelope.data.version, '1.7.0');
+  assert.equal(helpEnvelope.data.version, '1.7.1');
 
   const cases = [
     ['reviews', '--no-grouped'],
@@ -7219,7 +7222,7 @@ test('v1.6 CLI help/MCP schemas expose --with-earliest/withEarliest and tool des
   const help = await runProcessWithFiles([cli, '--help']);
   assert.equal(help.code, 0, help.stderr);
   const helpEnvelope = JSON.parse(help.stdout);
-  assert.equal(helpEnvelope.data.version, '1.7.0');
+  assert.equal(helpEnvelope.data.version, '1.7.1');
   assert.ok(helpEnvelope.data.usage.includes('--with-earliest'));
   assert.ok(helpEnvelope.data.usage.includes('noon reviews --batch'));
 
@@ -7379,7 +7382,7 @@ function makeV17ProductPayload(
   return { product };
 }
 
-function makeV17CatalogSession({ hits, pdpHandler }) {
+function makeV17CatalogSession({ hits, pdpHandler, facets = [] }) {
   const calls = [];
   return {
     calls,
@@ -7398,7 +7401,7 @@ function makeV17CatalogSession({ hits, pdpHandler }) {
           nbPages: 1,
           hitsPerPage: list.length,
           hits: list,
-          facets: [],
+          facets,
         },
       };
     },
@@ -8346,7 +8349,7 @@ test('v1.7 docs, skill, plugin, INSTALL_PROMPT sync and zero console.log / hardc
     'suggestedPrompts',
     'version',
   ]);
-  assert.equal(plugin.version, '1.7.0');
+  assert.equal(plugin.version, '1.7.1');
 
   const fenceRe = /````markdown\r?\n([\s\S]*?)\r?\n````/;
   assert.equal(
@@ -8356,7 +8359,7 @@ test('v1.7 docs, skill, plugin, INSTALL_PROMPT sync and zero console.log / hardc
   );
 
   const requiredTokens = [
-    '1.7.0',
+    '1.7.1',
     '--enrich-pdp',
     '--enrich-pdp-limit',
     '--enrich-pdp-all',
@@ -8414,7 +8417,7 @@ test('v1.7 docs, skill, plugin, INSTALL_PROMPT sync and zero console.log / hardc
   const help = await runProcessWithFiles([cli, '--help']);
   assert.equal(help.code, 0, help.stderr);
   const helpEnvelope = JSON.parse(help.stdout);
-  assert.equal(helpEnvelope.data.version, '1.7.0');
+  assert.equal(helpEnvelope.data.version, '1.7.1');
   for (const flag of [
     '--enrich-pdp',
     '--enrich-pdp-limit',
@@ -8452,7 +8455,7 @@ test('v1.7 docs, skill, plugin, INSTALL_PROMPT sync and zero console.log / hardc
       .split(/\r?\n/)
       .filter((line) => line.trim() !== '')
       .map((line) => JSON.parse(line));
-    assert.equal(messages.find((m) => m.id === 1).result.serverInfo.version, '1.7.0');
+    assert.equal(messages.find((m) => m.id === 1).result.serverInfo.version, '1.7.1');
     const tools = new Map(
       messages.find((m) => m.id === 2).result.tools.map((tool) => [tool.name, tool]),
     );
@@ -8490,6 +8493,799 @@ test('v1.7 docs, skill, plugin, INSTALL_PROMPT sync and zero console.log / hardc
     path.join(REPO_ROOT, 'INSTALL_PROMPT.md'),
     path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
     path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'plugin.json'),
+    path.join(REPO_ROOT, 'package.json'),
+  ];
+  for (const file of scanned) {
+    const text = await fs.readFile(file, 'utf8');
+    assert.ok(!text.includes(forbiddenPort), `hardcoded proxy port found in ${path.relative(REPO_ROOT, file)}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v1.7.1 feature tests: facet discovery, uniform data quality warnings,
+// PDP passthrough/after-rank, shared review pool dedupe, brand casing fix,
+// adSlotsPresent and docs/CLI/MCP sync invariants
+// ---------------------------------------------------------------------------
+
+test('v1.7.1 extractAvailableFacets + listFacets discovery (1 page, items:[], availableFacets) and facetZeroHitHint', async () => {
+  assert.deepEqual(extractAvailableFacets(null), []);
+  assert.deepEqual(extractAvailableFacets({}), []);
+  assert.deepEqual(extractAvailableFacets('not-an-array'), []);
+
+  const rawFacets = [
+    {
+      code: 'brand',
+      name: 'Brand',
+      data: [
+        { code: 'crucial', name: 'Crucial', count: 10 },
+        { code: '', name: 'Filtered empty code', count: 3 },
+        null,
+      ],
+    },
+    {
+      code: 'hdd_storage_capacity',
+      name: 'Storage Capacity',
+      values: [
+        { code: '1_0tb_2_0tb', label: '1 TB - 2 TB', count: '7' },
+        { code: '2_0tb_4_0tb', count: null },
+      ],
+    },
+    { code: 'entries_facet', entries: [{ code: 'x', name: 'X' }] },
+    { code: 'noopts', name: 'No options' },
+    { code: '', name: 'Empty facet code', data: [{ code: 'ignored', name: 'Ignored' }] },
+    null,
+  ];
+  const expectedCompact = [
+    {
+      code: 'brand',
+      name: 'Brand',
+      optionCount: 1,
+      options: [{ code: 'crucial', name: 'Crucial', count: 10 }],
+    },
+    {
+      code: 'hdd_storage_capacity',
+      name: 'Storage Capacity',
+      optionCount: 2,
+      options: [
+        { code: '1_0tb_2_0tb', name: '1 TB - 2 TB', count: 7 },
+        { code: '2_0tb_4_0tb', name: '2_0tb_4_0tb', count: null },
+      ],
+    },
+    {
+      code: 'entries_facet',
+      name: 'entries_facet',
+      optionCount: 1,
+      options: [{ code: 'x', name: 'X', count: null }],
+    },
+    { code: 'noopts', name: 'No options', optionCount: 0, options: [] },
+  ];
+  assert.deepEqual(extractAvailableFacets(rawFacets), expectedCompact);
+
+  // MCP inline trimming removes raw facets but keeps compact availableFacets intact.
+  const inlineData = { facets: rawFacets, availableFacets: expectedCompact };
+  trimFacetsForInline(inlineData, { includeFacets: false });
+  assert.equal(inlineData.facetsOmittedInline, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(inlineData, 'facets'), false);
+  assert.deepEqual(inlineData.availableFacets, expectedCompact);
+
+  const calls = [];
+  let pdpCalls = 0;
+  const session = {
+    async fetchApiJson({ url }) {
+      calls.push(url);
+      return {
+        data: {
+          nbHits: 100,
+          nbPages: 5,
+          hitsPerPage: 50,
+          hits: [{ sku: 'L1', name: 'Facet SSD 1TB', brand: 'Acme', price: 100 }],
+          facets: rawFacets,
+        },
+      };
+    },
+  };
+  const listed = await fetchCategory(session, {
+    site: 'uae-en',
+    slugOrUrl: 'internal-solid-state-drives',
+    pages: 3,
+    sweepSorts: true,
+    enrichPdp: true,
+    listFacets: true,
+    onProgress: () => {
+      pdpCalls += 1;
+    },
+  });
+  assert.equal(calls.length, 1, 'listFacets must fetch exactly one page even with pages/sweepSorts/enrichPdp');
+  assert.equal(pdpCalls, 0, 'listFacets must ignore enrichPdp');
+  assert.deepEqual(listed.items, []);
+  assert.equal(listed.listFacets, true);
+  assert.equal(listed.pagesFetched, 1);
+  assert.equal(listed.uniqueSkuCount, 0);
+  assert.equal(listed.rawRowCount, 1);
+  assert.equal(listed.adCount, 0);
+  assert.equal(listed.adSlotsPresent, false);
+  assert.deepEqual(listed.availableFacets, expectedCompact);
+  assert.equal(listed.facets.length, rawFacets.length);
+  assert.equal(listed.filters.listFacets, true);
+  assert.deepEqual(listed.dataQualitySummary, { rowsWithWarnings: 0, totalWarnings: 0, byCode: {} });
+  assert.ok(listed.facetZeroHitHint === null);
+
+  const searchCalls = [];
+  const searchSession = {
+    async fetchApiJson({ url }) {
+      searchCalls.push(url);
+      return {
+        data: {
+          nbHits: 1,
+          nbPages: 3,
+          hitsPerPage: 1,
+          hits: [{ sku: 'L2', name: 'Search Facet SSD', brand: 'Acme', price: 90 }],
+          facets: rawFacets,
+        },
+      };
+    },
+  };
+  const searched = await fetchSearch(searchSession, {
+    site: 'saudi-en',
+    query: 'ssd',
+    pages: 3,
+    listFacets: true,
+  });
+  assert.equal(searchCalls.length, 1);
+  assert.equal(searched.sourceType, 'search');
+  assert.equal(searched.query, 'ssd');
+  assert.equal(searched.listFacets, true);
+  assert.deepEqual(searched.items, []);
+  assert.deepEqual(searched.availableFacets, expectedCompact);
+  assert.equal(searched.filters.listFacets, true);
+
+  // Facet filter returning 0 hits sets facetZeroHitHint; >0 hits leaves it null.
+  const zeroHitSession = {
+    async fetchApiJson() {
+      return {
+        data: { nbHits: 0, nbPages: 0, hitsPerPage: 50, hits: [], facets: rawFacets },
+      };
+    },
+  };
+  const zero = await fetchCategory(zeroHitSession, {
+    site: 'uae-en',
+    slugOrUrl: 'internal-solid-state-drives',
+    facets: 'hdd_storage_capacity=1_0tb_2_0tb',
+  });
+  assert.equal(typeof zero.facetZeroHitHint, 'string');
+  assert.match(zero.facetZeroHitHint, /Facet filter\(s\) returned 0 hits/);
+  assert.ok(zero.facetZeroHitHint.includes('facets[].data[].code'));
+  assert.deepEqual(zero.filters.facets, { hdd_storage_capacity: ['1_0tb_2_0tb'] });
+
+  const positive = await fetchCategory(
+    makeV17CatalogSession({
+      hits: [{ sku: 'H1', name: 'Hit SSD 1TB', brand: 'Acme', price: 100 }],
+      facets: rawFacets,
+    }),
+    {
+      site: 'uae-en',
+      slugOrUrl: 'internal-solid-state-drives',
+      facets: 'hdd_storage_capacity=1_0tb_2_0tb',
+    },
+  );
+  assert.equal(positive.facetZeroHitHint, null);
+  assert.equal(positive.items.length, 1);
+});
+
+test('v1.7.1 uniform data_quality_warnings on ALL catalog rows, dataQualitySummary, and enriched refresh with pdp specs', async () => {
+  assert.equal(
+    SLIM_PRODUCT_COLUMNS.indexOf('data_quality_warnings'),
+    SLIM_PRODUCT_COLUMNS.indexOf('plp_specifications') + 1,
+  );
+
+  const hits = [
+    { sku: 'C1', name: 'Clean SSD 1TB', brand: 'Acme', brand_code: 'acme', price: 100, sale_price: 90 },
+    { sku: 'C2', name: 'Generic SSD 1TB', brand: 'Generic', brand_code: 'generic', price: 100 },
+    {
+      sku: 'C3',
+      name: 'Mismatch SSD 1TB',
+      brand: 'Brand3',
+      brand_code: 'brand3',
+      price: 100,
+      plp_specifications: { 'Storage Capacity': '1 GB' },
+    },
+  ];
+  const listResult = await fetchCategory(makeV17CatalogSession({ hits }), {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+  });
+  const bySku = new Map(listResult.items.map((item) => [item.sku, item]));
+  for (const item of listResult.items) {
+    assert.ok(Array.isArray(item.data_quality_warnings), `${item.sku} must carry array data_quality_warnings`);
+  }
+  assert.deepEqual(bySku.get('C1').data_quality_warnings, []);
+  assert.ok(
+    bySku.get('C2').data_quality_warnings.some((w) => w.code === 'generic_brand_verify_image'),
+  );
+  assert.ok(
+    bySku.get('C3').data_quality_warnings.some((w) => w.code === 'spec_capacity_mismatch'),
+  );
+  assert.deepEqual(listResult.dataQualitySummary, {
+    rowsWithWarnings: 2,
+    totalWarnings: 2,
+    byCode: { generic_brand_verify_image: 1, spec_capacity_mismatch: 1 },
+  });
+
+  const enrichedHits = [
+    {
+      sku: 'E1',
+      name: 'Enriched SSD 1TB',
+      brand: 'Acme',
+      brand_code: 'acme',
+      price: 100,
+      rating_count: null,
+      rating_value: null,
+    },
+    {
+      sku: 'E2',
+      name: 'Keep Clean SSD 1TB',
+      brand: 'Acme',
+      brand_code: 'acme',
+      price: 110,
+      rating_count: 10,
+      rating_value: 4.2,
+    },
+  ];
+  const mismatchPdp = makeV17ProductPayload('E1', {
+    title: 'Enriched SSD 1TB',
+    specs: [{ name: 'Storage Capacity', value: '1 GB' }],
+  });
+  const session = makeV17CatalogSession({
+    hits: enrichedHits,
+    pdpHandler() {
+      return { data: mismatchPdp };
+    },
+  });
+  const enriched = await fetchCategory(session, {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    enrichPdp: true,
+  });
+  const e1 = enriched.items.find((item) => item.sku === 'E1');
+  const e2 = enriched.items.find((item) => item.sku === 'E2');
+  assert.equal(e1.pdp_enriched, true);
+  assert.ok(
+    e1.data_quality_warnings.some((w) => w.code === 'spec_capacity_mismatch'),
+    'enriched row must be refreshed with full pdp.specifications',
+  );
+  assert.deepEqual(e1.pdp_specifications, { 'Storage Capacity': '1 GB' });
+  assert.equal(e2.pdp_enriched, false);
+  assert.deepEqual(e2.data_quality_warnings, []);
+  assert.deepEqual(enriched.dataQualitySummary, {
+    rowsWithWarnings: 1,
+    totalWarnings: 1,
+    byCode: { spec_capacity_mismatch: 1 },
+  });
+});
+
+test('v1.7.1 summarizePdpGroups + enrichPdp passthrough + enrichPdpAfterRank runs after dedupe/rank/top with WAF 0-retry', async () => {
+  assert.deepEqual(summarizePdpGroups(null), []);
+  assert.deepEqual(summarizePdpGroups({}), []);
+  // Real Noon v3 PDP groups omit is_active/selected and identify the active option by matching currentSku
+  const skuMatched = summarizePdpGroups(
+    [
+      {
+        code: 'storage_capacity',
+        name: 'Storage Capacity',
+        options: [
+          { name: '1 TB', sku: 'N46008120A' },
+          { name: '2 TB', sku: 'N49318970A' },
+        ],
+      },
+    ],
+    'N49318970A',
+  );
+  assert.equal(skuMatched[0].selected, '2 TB');
+  assert.equal(skuMatched[0].options[0].selected, false);
+  assert.equal(skuMatched[0].options[1].selected, true);
+  const rawGroups = [
+    {
+      code: 'capacity',
+      name: 'Capacity',
+      options: [
+        { name: '1 TB', sku: 'S1', selected: true },
+        { name: '2 TB', sku: 'S2' },
+      ],
+    },
+    {
+      group_code: 'color',
+      title: 'Color',
+      items: [
+        { label: 'Black', catalog_sku: 'S3', is_active: true },
+        { value: 'White', sku: 'S4', isActive: false },
+      ],
+    },
+    {
+      code: 'g3',
+      label: 'G3',
+      values: [{ title: 'V1', sku: 'S5', is_selected: true }],
+    },
+    { code: 'g4', name: 'G4', data: [{ name: 'V2', sku: 'S6' }] },
+    { code: 'g5', name: 'G5', options: [] },
+    null,
+  ];
+  const expectedGroups = [
+    {
+      code: 'capacity',
+      name: 'Capacity',
+      selected: '1 TB',
+      options: [
+        { name: '1 TB', sku: 'S1', selected: true },
+        { name: '2 TB', sku: 'S2', selected: false },
+      ],
+    },
+    {
+      code: 'color',
+      name: 'Color',
+      selected: 'Black',
+      options: [
+        { name: 'Black', sku: 'S3', selected: true },
+        { name: 'White', sku: 'S4', selected: false },
+      ],
+    },
+    {
+      code: 'g3',
+      name: 'G3',
+      selected: 'V1',
+      options: [{ name: 'V1', sku: 'S5', selected: true }],
+    },
+    {
+      code: 'g4',
+      name: 'G4',
+      selected: null,
+      options: [{ name: 'V2', sku: 'S6', selected: false }],
+    },
+    { code: 'g5', name: 'G5', selected: null, options: [] },
+  ];
+  assert.deepEqual(summarizePdpGroups(rawGroups), expectedGroups);
+
+  const pdpPayload = makeV17ProductPayload('P1', {
+    brand: 'Kingston',
+    brandCode: 'kingston',
+    specs: [{ name: 'Storage Capacity', value: '1 TB' }],
+  });
+  pdpPayload.product.category_code = 'electronics/ssd';
+  pdpPayload.product.groups = rawGroups;
+  const pdpCalls = [];
+  const enrichSession = makeV17CatalogSession({
+    hits: [
+      {
+        sku: 'P1',
+        name: 'Mystery SSD 1TB',
+        price: 200,
+        rating_count: null,
+        rating_value: null,
+      },
+    ],
+    pdpHandler(sku) {
+      pdpCalls.push(sku);
+      return { data: pdpPayload };
+    },
+  });
+  const enriched = await fetchCategory(enrichSession, {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    enrichPdp: true,
+  });
+  const p1 = enriched.items[0];
+  assert.equal(p1.pdp_enriched, true);
+  assert.deepEqual(p1.pdp_specifications, { 'Storage Capacity': '1 TB' });
+  assert.equal(p1.category_code, 'electronics/ssd');
+  assert.deepEqual(p1.variant_groups, expectedGroups);
+  assert.equal(p1.variant_groups[0].selected, '1 TB');
+  assert.equal(enriched.enrichmentSummary.stage, 'before_rank');
+  assert.deepEqual(pdpCalls, ['P1']);
+
+  // after-rank: dedupeReviewPools -> rankBy -> top -> enrich ONLY final Top-N.
+  const rankedCalls = [];
+  const rankedSession = makeV17CatalogSession({
+    hits: [
+      { sku: 'P1', name: 'Pool SSD 1TB', brand: 'Acme', brand_code: 'acme', price: 300, rating_value: 4.5, rating_count: 100 },
+      { sku: 'P2', name: 'Pool SSD 2TB', brand: 'Acme', brand_code: 'acme', price: 200, rating_value: 4.5, rating_count: 100 },
+      { sku: 'O1', name: 'Other SSD', brand: 'Other', brand_code: 'other', price: 150, rating_value: 4.2, rating_count: 50 },
+      { sku: 'O2', name: 'Third SSD', brand: 'Third', brand_code: 'third', price: 100, rating_value: 4.0, rating_count: 10 },
+    ],
+    pdpHandler(sku) {
+      rankedCalls.push(sku);
+      return { data: makeV17ProductPayload(sku, { brand: 'Filled', brandCode: 'filled' }) };
+    },
+  });
+  const ranked = await fetchCategory(rankedSession, {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    dedupeReviewPools: true,
+    rankBy: 'rating_count',
+    top: 2,
+    enrichPdp: true,
+    enrichPdpMissingOnly: false,
+    enrichPdpAfterRank: true,
+  });
+  assert.deepEqual(ranked.items.map((item) => item.sku), ['P2', 'O1']);
+  assert.deepEqual(rankedCalls, ['P2', 'O1'], 'only final Top-N rows may be enriched after ranking');
+  assert.ok(ranked.items.every((item) => item.pdp_enriched === true));
+  assert.equal(ranked.enrichmentSummary.stage, 'after_rank');
+  assert.equal(ranked.enrichmentSummary.attempted, 2);
+  assert.equal(ranked.enrichmentSummary.enriched, 2);
+  assert.deepEqual(ranked.reviewPoolDedupeSummary, {
+    collapsedPoolCount: 1,
+    droppedVariantCount: 1,
+    beforeCount: 4,
+    afterCount: 3,
+  });
+  assert.equal(rankedSession.calls.length, 3, '1 catalog call + 2 PDP calls only');
+
+  const wafPdpCalls = [];
+  const wafSession = makeV17CatalogSession({
+    hits: [
+      { sku: 'W1', name: 'WAF Top SSD', brand: 'A', price: 100, rating_count: 500, rating_value: 4.0 },
+      { sku: 'W2', name: 'WAF Second SSD', brand: 'B', price: 100, rating_count: 400, rating_value: 4.0 },
+    ],
+    pdpHandler(sku) {
+      wafPdpCalls.push(sku);
+      throw new NoonToolError(ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED, 'blocked', 'verify manually', {
+        status: 429,
+      });
+    },
+  });
+  await assert.rejects(
+    () =>
+      fetchCategory(wafSession, {
+        site: 'uae-en',
+        slugOrUrl: 'data-storage',
+        enrichPdp: true,
+        enrichPdpAfterRank: true,
+        enrichPdpMissingOnly: false,
+        rankBy: 'rating_count',
+        top: 2,
+      }),
+    (err) => err instanceof NoonToolError && err.code === ERROR_CODES.WAF_OR_CAPTCHA_BLOCKED,
+  );
+  assert.deepEqual(wafPdpCalls, ['W1'], 'WAF during after-rank enrichment must abort with 0 retries');
+  assert.equal(wafSession.calls.length, 2, 'one catalog call + one PDP call only');
+});
+
+test('v1.7.1 collapseSharedReviewPools + collectCatalog dedupeReviewPools before rank/top and summary metadata', async () => {
+  const poolItems = [
+    { sku: 'A1', name: 'A1', brand: 'Acme', price: 300, rating_value: 4.5, rating_count: 100, is_sponsored: true, bsr_numeric: 1 },
+    { sku: 'A2', name: 'A2', brand: 'Acme', price: 250, rating_value: 4.5, rating_count: 100, is_sponsored: false, bsr_numeric: 5 },
+    { sku: 'A3', name: 'A3', brand: 'Acme', price: 220, rating_value: 4.5, rating_count: 100, is_sponsored: false, bsr_numeric: 5 },
+    { sku: 'B1', name: 'B1', brand: 'Beta', price: 50, rating_value: 4.1, rating_count: 20, is_sponsored: false },
+    { sku: 'B2', name: 'B2', brand: 'Beta', price: 80, rating_value: 4.1, rating_count: 20, is_sponsored: false, bsr_numeric: 9 },
+    { sku: 'C1', name: 'C1', brand: 'Gamma', price: 70, rating_value: 4.0, rating_count: 10, is_sponsored: false, bsr_numeric: 3, page: 2, rank_on_page: 1 },
+    { sku: 'C2', name: 'C2', brand: 'Gamma', price: 70, rating_value: 4.0, rating_count: 10, is_sponsored: false, bsr_numeric: 3, page: 1, rank_on_page: 2 },
+    { sku: 'Solo', name: 'Solo', brand: 'SoloBrand', price: 10, rating_value: 4.9, rating_count: 500 },
+  ];
+  const collapsed = collapseSharedReviewPools(poolItems);
+  assert.equal(collapsed.beforeCount, 8);
+  assert.equal(collapsed.afterCount, 4);
+  assert.equal(collapsed.collapsedPoolCount, 3);
+  assert.equal(collapsed.droppedVariantCount, 4);
+  assert.deepEqual(collapsed.items.map((item) => item.sku), ['A3', 'B2', 'C2', 'Solo']);
+  assert.equal(collapsed.items[3], poolItems[7], 'non-shared-pool rows pass through unchanged');
+
+  const a3 = collapsed.items[0];
+  assert.deepEqual(a3.review_pool_skus, ['A1', 'A2', 'A3']);
+  assert.equal(a3.review_pool_sku_count, 3);
+  assert.equal(a3.review_pool_min_price, 220);
+  assert.equal(a3.review_pool_max_price, 300);
+  assert.equal(a3.suspected_shared_review_pool, true);
+  assert.ok(typeof a3.review_pool_key === 'string' && a3.review_pool_key.length > 0);
+
+  const b2 = collapsed.items[1];
+  assert.equal(b2.sku, 'B2', 'non-sponsored with bsr_numeric beats cheaper member without bsr');
+  assert.deepEqual(b2.review_pool_skus, ['B1', 'B2']);
+  assert.equal(b2.review_pool_min_price, 50);
+  assert.equal(b2.review_pool_max_price, 80);
+
+  const c2 = collapsed.items[2];
+  assert.equal(c2.sku, 'C2', 'earliest (page, rank_on_page) breaks price/bsr ties');
+  assert.deepEqual(c2.review_pool_skus, ['C1', 'C2']);
+  assert.equal(c2.review_pool_min_price, 70);
+  assert.equal(c2.review_pool_max_price, 70);
+
+  const dedupeHits = [
+    { sku: 'D1', name: 'Pool Variant 1', brand: 'Acme', brand_code: 'acme', price: 300, rating_value: 4.5, rating_count: 100 },
+    { sku: 'D2', name: 'Pool Variant 2', brand: 'Acme', brand_code: 'acme', price: 200, rating_value: 4.5, rating_count: 100 },
+    { sku: 'D3', name: 'Other SSD', brand: 'Other', brand_code: 'other', price: 150, rating_value: 4.2, rating_count: 90 },
+  ];
+  const deduped = await fetchCategory(makeV17CatalogSession({ hits: dedupeHits }), {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    dedupeReviewPools: true,
+    rankBy: 'rating_count',
+    top: 2,
+  });
+  assert.equal(deduped.dedupeReviewPools, true);
+  assert.equal(deduped.filters.dedupeReviewPools, true);
+  assert.deepEqual(deduped.reviewPoolDedupeSummary, {
+    collapsedPoolCount: 1,
+    droppedVariantCount: 1,
+    beforeCount: 3,
+    afterCount: 2,
+  });
+  assert.deepEqual(deduped.items.map((item) => item.sku), ['D2', 'D3'], 'pool must collapse BEFORE rankBy/top');
+  const rep = deduped.items[0];
+  assert.deepEqual(rep.review_pool_skus, ['D1', 'D2']);
+  assert.equal(rep.review_pool_sku_count, 2, 'collapsed pool metadata must survive later annotation');
+  assert.equal(rep.review_pool_min_price, 200);
+  assert.equal(rep.review_pool_max_price, 300);
+  assert.equal(rep.suspected_shared_review_pool, true);
+  assert.ok(typeof rep.review_pool_key === 'string' && rep.review_pool_key.length > 0);
+
+  const disabled = await fetchCategory(makeV17CatalogSession({ hits: dedupeHits }), {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+  });
+  assert.equal(disabled.dedupeReviewPools, false);
+  assert.equal(disabled.reviewPoolDedupeSummary, null);
+});
+
+test('v1.7.1 applyCanonicalBrands official brandFacetMap casing priority without mutating raw brand', () => {
+  const crucialItems = Array.from({ length: 10 }, (_, index) => ({
+    sku: `CR${index}`,
+    brand: 'crucial',
+    brand_code: `c${index}`,
+  }));
+  applyCanonicalBrands(crucialItems, { brandFacetMap: { crucial: 'Crucial' } });
+  for (const item of crucialItems) {
+    assert.equal(item.brand, 'crucial', 'raw brand must remain untouched');
+    assert.equal(item.brand_code.startsWith('c'), true);
+    assert.equal(item.brand_source, 'brand');
+    assert.equal(item.brand_canonical, 'Crucial', 'official facet display casing must win over 10 lowercase rows');
+  }
+
+  const mapItems = Array.from({ length: 10 }, (_, index) => ({
+    sku: `CM${index}`,
+    brand: 'crucial',
+    brand_code: `cm${index}`,
+  }));
+  applyCanonicalBrands(mapItems, { brandFacetMap: new Map([['crucial', 'Crucial']]) });
+  for (const item of mapItems) {
+    assert.equal(item.brand, 'crucial');
+    assert.equal(item.brand_source, 'brand');
+    assert.equal(item.brand_canonical, 'Crucial');
+  }
+
+  const unmapped = [
+    { sku: 'UM1', brand: 'mysterybrand', brand_code: 'um1' },
+    { sku: 'UM2', brand: 'mysterybrand', brand_code: 'um2' },
+  ];
+  applyCanonicalBrands(unmapped, { brandFacetMap: { crucial: 'Crucial' } });
+  assert.equal(unmapped[0].brand, 'mysterybrand');
+  assert.equal(unmapped[0].brand_canonical, 'mysterybrand', 'brands absent from brandFacetMap must not be auto-capitalized');
+  assert.equal(unmapped[0].brand_source, 'brand');
+
+  const aliasItems = [{ sku: 'AL1', brand: 'crucial', brand_code: 'al1' }];
+  applyCanonicalBrands(aliasItems, {
+    brandFacetMap: { crucial: 'Crucial' },
+    brandAliases: { crucial: 'AliasBrand' },
+  });
+  assert.equal(aliasItems[0].brand, 'crucial');
+  assert.equal(aliasItems[0].brand_canonical, 'AliasBrand');
+  assert.equal(aliasItems[0].brand_source, 'brand_alias');
+});
+
+test('v1.7.1 adSlotsPresent true when adCount > 0, false when 0 across collectCatalog and computeMarketSummary even with excludeAds', async () => {
+  const adHits = [
+    { sku: 'AD1', name: 'Sponsored SSD 1TB', brand: 'Acme', price: 100, is_ad: true },
+    { sku: 'ORG1', name: 'Organic SSD 1TB', brand: 'Acme', price: 110 },
+  ];
+  const withAds = await fetchCategory(makeV17CatalogSession({ hits: adHits }), {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+  });
+  assert.equal(withAds.adCount, 1);
+  assert.equal(withAds.adSlotsPresent, true);
+
+  const adsExcluded = await fetchCategory(makeV17CatalogSession({ hits: adHits }), {
+    site: 'uae-en',
+    slugOrUrl: 'data-storage',
+    excludeAds: true,
+    dedupe: true,
+  });
+  assert.equal(adsExcluded.adCount, 1);
+  assert.equal(adsExcluded.adSlotsPresent, true, 'adSlotsPresent reflects pre-excludeAds fetched ads');
+  assert.deepEqual(adsExcluded.items.map((item) => item.sku), ['ORG1']);
+
+  const noAds = await fetchCategory(
+    makeV17CatalogSession({
+      hits: [{ sku: 'ORG2', name: 'Organic SSD 2TB', brand: 'Acme', price: 120 }],
+    }),
+    { site: 'uae-en', slugOrUrl: 'data-storage' },
+  );
+  assert.equal(noAds.adCount, 0);
+  assert.equal(noAds.adSlotsPresent, false);
+
+  const summaryWithAds = computeMarketSummary({
+    site: 'uae-en',
+    currency: 'AED',
+    rawRowCount: 2,
+    adCount: 1,
+    items: [{ sku: 'ORG1', name: 'Organic SSD 1TB', brand: 'Acme', price: 110 }],
+  });
+  assert.equal(summaryWithAds.adSlotsPresent, true);
+  const summaryNoAds = computeMarketSummary({
+    site: 'uae-en',
+    currency: 'AED',
+    rawRowCount: 1,
+    adCount: 0,
+    items: [{ sku: 'ORG1', name: 'Organic SSD 1TB', brand: 'Acme', price: 110 }],
+  });
+  assert.equal(summaryNoAds.adSlotsPresent, false);
+  const summaryDirectAds = computeMarketSummary({
+    site: 'uae-en',
+    currency: 'AED',
+    items: [
+      { sku: 'AD1', name: 'Ad SSD', brand: 'Acme', price: 100, is_sponsored: true },
+      { sku: 'ORG1', name: 'Organic SSD', brand: 'Acme', price: 110 },
+    ],
+  });
+  assert.equal(summaryDirectAds.adSlotsPresent, true);
+  const summaryDirectClean = computeMarketSummary({
+    site: 'uae-en',
+    currency: 'AED',
+    items: [{ sku: 'ORG1', name: 'Organic SSD', brand: 'Acme', price: 110 }],
+  });
+  assert.equal(summaryDirectClean.adSlotsPresent, false);
+});
+
+test('v1.7.1 CLI/MCP/docs/skill/plugin/INSTALL_PROMPT sync and zero console.log / hardcoded proxy port invariants', async () => {
+  const readme = await fs.readFile(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  const install = await fs.readFile(path.join(REPO_ROOT, 'INSTALL_PROMPT.md'), 'utf8');
+  const skill = await fs.readFile(
+    path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const pluginSkill = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
+    'utf8',
+  );
+  const rules = await fs.readFile(
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+    'utf8',
+  );
+  const plugin = JSON.parse(
+    await fs.readFile(path.join(REPO_ROOT, 'plugin', 'noon-research', 'plugin.json'), 'utf8'),
+  );
+  assert.equal(skill, pluginSkill, 'root and plugin SKILL.md must be byte-for-byte identical');
+  assert.deepEqual(Object.keys(plugin).sort(), [
+    'description',
+    'displayName',
+    'name',
+    'suggestedPrompts',
+    'version',
+  ]);
+  assert.equal(plugin.version, '1.7.1');
+
+  const fenceRe = /````markdown\r?\n([\s\S]*?)\r?\n````/;
+  assert.equal(
+    readme.match(fenceRe)?.[1] || '',
+    install.match(fenceRe)?.[1] || '',
+    'README embedded INSTALL_PROMPT block must match INSTALL_PROMPT.md',
+  );
+
+  const requiredTokens = [
+    '1.7.1',
+    '--list-facets',
+    'facetZeroHitHint',
+    'availableFacets',
+    'facets[].data[].code',
+    'hdd_storage_capacity=1_0tb_2_0tb',
+    'dataQualitySummary',
+    '--enrich-pdp-after-rank',
+    'enrichPdpAfterRank',
+    'pdp_specifications',
+    'category_code',
+    'variant_groups',
+    '--dedupe-review-pools',
+    'dedupeReviewPools',
+    'reviewPoolDedupeSummary',
+    'estimated_sales',
+    'brandFacetMap',
+    'adSlotsPresent',
+  ];
+  for (const [name, doc] of Object.entries({ readme, install, skill, rules })) {
+    for (const token of requiredTokens) {
+      assert.ok(doc.includes(token), `${name} missing v1.7.1 token "${token}"`);
+    }
+  }
+  assert.ok(install.includes('noon --version'));
+  assert.ok(install.includes('1.7.1'));
+
+  const cli = path.join(REPO_ROOT, 'bin', 'noon.mjs');
+  const help = await runProcessWithFiles([cli, '--help']);
+  assert.equal(help.code, 0, help.stderr);
+  const helpEnvelope = JSON.parse(help.stdout);
+  assert.equal(helpEnvelope.data.version, '1.7.1');
+  for (const flag of [
+    '--list-facets',
+    '--dedupe-review-pools',
+    '--enrich-pdp-after-rank',
+    '--enrich-pdp',
+    '--facet',
+  ]) {
+    assert.ok(helpEnvelope.data.usage.includes(flag), `CLI help missing ${flag}`);
+  }
+  const version = await runProcessWithFiles([cli, '--version']);
+  assert.equal(version.code, 0, version.stderr);
+  assert.equal(JSON.parse(version.stdout).data.version, '1.7.1');
+
+  const requests = [
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'toolkit-v171-schema-test', version: '1.0.0' },
+      },
+    },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+  ];
+  const dir = await makeTempDir('v171-mcp-schema-');
+  try {
+    const result = await runProcessWithFiles([path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs')], {
+      stdinText: `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      timeoutMs: 20000,
+      env: { NOON_HOME: dir },
+    });
+    assert.equal(result.code, 0, result.stderr);
+    const messages = result.stdout
+      .split(/\r?\n/)
+      .filter((line) => line.trim() !== '')
+      .map((line) => JSON.parse(line));
+    assert.equal(messages.find((m) => m.id === 1).result.serverInfo.version, '1.7.1');
+    const toolList = messages.find((m) => m.id === 2).result.tools;
+    assert.equal(toolList.length, 19);
+    const tools = new Map(toolList.map((tool) => [tool.name, tool]));
+    for (const toolName of ['noon_category', 'noon_search', 'noon_market_summary', 'noon_new_winners']) {
+      const props = tools.get(toolName).inputSchema.properties;
+      assert.ok(props.listFacets, `${toolName} missing listFacets`);
+      assert.ok(props.enrichPdpAfterRank, `${toolName} missing enrichPdpAfterRank`);
+      assert.ok(props.dedupeReviewPools, `${toolName} missing dedupeReviewPools`);
+      assert.match(
+        props.listFacets.description,
+        /availableFacets/,
+        `${toolName} listFacets description must mention availableFacets`,
+      );
+    }
+    assert.ok(tools.get('noon_snapshot_save').inputSchema.properties.listFacets);
+    assert.ok(tools.get('noon_snapshot_save').inputSchema.properties.dedupeReviewPools);
+    assert.ok(tools.get('noon_snapshot_save').inputSchema.properties.enrichPdpAfterRank);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+
+  const coreDir = path.join(REPO_ROOT, 'src', 'core');
+  const guardedFiles = [
+    path.join(REPO_ROOT, 'src', 'cdp-client.mjs'),
+    ...(await fs.readdir(coreDir))
+      .filter((name) => name.endsWith('.mjs'))
+      .map((name) => path.join(coreDir, name)),
+    path.join(REPO_ROOT, 'bin', 'noon-mcp.mjs'),
+    path.join(REPO_ROOT, 'bin', 'noon.mjs'),
+  ];
+  for (const file of guardedFiles) {
+    const text = await fs.readFile(file, 'utf8');
+    assert.ok(!/console\.log\s*\(/.test(text), `console.log found in ${path.relative(REPO_ROOT, file)}`);
+  }
+
+  const forbiddenPort = `${178}${97}`;
+  const scanned = [
+    ...guardedFiles,
+    path.join(REPO_ROOT, 'README.md'),
+    path.join(REPO_ROOT, 'INSTALL_PROMPT.md'),
+    path.join(REPO_ROOT, '.agents', 'skills', 'noon-research', 'SKILL.md'),
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'rules', 'AGENTS.md'),
+    path.join(REPO_ROOT, 'plugin', 'noon-research', 'skills', 'noon-research', 'SKILL.md'),
     path.join(REPO_ROOT, 'plugin', 'noon-research', 'plugin.json'),
     path.join(REPO_ROOT, 'package.json'),
   ];

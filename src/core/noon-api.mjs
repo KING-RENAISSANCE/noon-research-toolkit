@@ -24,6 +24,7 @@ import {
   formatPriceDisplay,
   normalizeBrandAliases,
   detectDataQualityWarnings,
+  collapseSharedReviewPools,
 } from './analytics.mjs';
 
 export { formatPriceDisplay };
@@ -78,6 +79,7 @@ export const SLIM_PRODUCT_COLUMNS = Object.freeze([
   'badges_or_nudges',
   'nudges_structured',
   'plp_specifications',
+  'data_quality_warnings',
   'product_url',
   'image_url',
 ]);
@@ -286,6 +288,94 @@ export function extractBrandFacetMap(facets) {
     }
   }
   return map;
+}
+
+export function extractAvailableFacets(facets) {
+  if (!Array.isArray(facets)) return [];
+  const out = [];
+  for (const facet of facets) {
+    if (!isPlainObject(facet)) continue;
+    const code = String(facet.code ?? '').trim();
+    if (!code) continue;
+    const name = String(facet.name ?? facet.label ?? facet.code ?? '').trim();
+    const rawOptions = Array.isArray(facet.data)
+      ? facet.data
+      : Array.isArray(facet.values)
+        ? facet.values
+        : Array.isArray(facet.entries)
+          ? facet.entries
+          : [];
+    const options = [];
+    for (const entry of rawOptions) {
+      if (!isPlainObject(entry)) continue;
+      const optionCode =
+        entry.code === null || entry.code === undefined ? '' : String(entry.code).trim();
+      if (!optionCode) continue;
+      const optionName = String(entry.name ?? entry.label ?? entry.code ?? '').trim();
+      options.push({
+        code: optionCode,
+        name: optionName,
+        count: toNumberOrNull(entry.count),
+      });
+    }
+    out.push({ code, name, optionCount: options.length, options });
+  }
+  return out;
+}
+
+export function summarizePdpGroups(groups, currentSku = null) {
+  if (!Array.isArray(groups)) return [];
+  const activeSku =
+    currentSku === null || currentSku === undefined
+      ? null
+      : String(currentSku).trim() || null;
+  const out = [];
+  for (const group of groups) {
+    if (!isPlainObject(group)) continue;
+    const rawCode = group.code ?? group.group_code ?? null;
+    const rawName = group.name ?? group.title ?? group.label ?? null;
+    const code =
+      rawCode === null || rawCode === undefined ? null : String(rawCode).trim() || null;
+    const name =
+      rawName === null || rawName === undefined ? null : String(rawName).trim() || null;
+    const rawOptions = Array.isArray(group.options)
+      ? group.options
+      : Array.isArray(group.items)
+        ? group.items
+        : Array.isArray(group.values)
+          ? group.values
+          : Array.isArray(group.data)
+            ? group.data
+            : [];
+    const options = [];
+    for (const opt of rawOptions) {
+      if (!isPlainObject(opt)) continue;
+      const rawOptName = opt.name ?? opt.label ?? opt.value ?? opt.title ?? null;
+      const optName =
+        rawOptName === null || rawOptName === undefined
+          ? null
+          : String(rawOptName).trim() || null;
+      const rawOptSku = opt.sku ?? opt.catalog_sku ?? null;
+      const optSku =
+        rawOptSku === null || rawOptSku === undefined
+          ? null
+          : String(rawOptSku).trim() || null;
+      const explicitSelected = Boolean(
+        opt.is_active ?? opt.isActive ?? opt.selected ?? opt.is_selected,
+      );
+      const selected =
+        explicitSelected || Boolean(activeSku && optSku && optSku === activeSku);
+      options.push({ name: optName, sku: optSku, selected });
+    }
+    const selectedOption = options.find((opt) => opt.selected) || null;
+    out.push({
+      code,
+      name,
+      selected: selectedOption ? selectedOption.name ?? selectedOption.sku ?? null : null,
+      options,
+    });
+  }
+  return out;
 }
 
 function isSellingFastHit(source) {
@@ -1298,6 +1388,7 @@ export function normalizeCatalogHit(hit, { site, currency, page, rankOnPage, cap
     badges_or_nudges: buildBadgesOrNudges(source, dealTag, lowStockNudge),
     nudges_structured: nudgesStructured,
     plp_specifications: plpSpecifications,
+    data_quality_warnings: [],
     product_url: buildProductUrl(source, siteConfig, sku),
     image_url: source.image_url || source.imageUrl || (Array.isArray(source.image_urls) ? source.image_urls[0] : null) || null,
   };
@@ -1719,6 +1810,9 @@ async function collectCatalog(session, options, isSearch) {
     enrichPdpLimit = rawLimit;
   }
   const enrichPdpMissingOnly = options.enrichPdpMissingOnly !== false;
+  const listFacets = Boolean(options.listFacets);
+  const enrichPdpAfterRank = Boolean(options.enrichPdpAfterRank);
+  const dedupeReviewPools = Boolean(options.dedupeReviewPools);
   const onProgress = options.onProgress;
   // Validate local ranking/top options before any network fetch.
   rankAndLimitProducts([], { rankBy, top });
@@ -1734,7 +1828,9 @@ async function collectCatalog(session, options, isSearch) {
   } else {
     sortsToRun = [String(options.sort || 'popularity').trim().toLowerCase() || 'popularity'];
   }
-  const sweepSorts = sortsToRun.length > 1;
+  if (listFacets) sortsToRun = [sortsToRun[0]];
+  const sweepSorts = !listFacets && sortsToRun.length > 1;
+  const effectivePages = listFacets ? 1 : pages;
   const rawItems = [];
   let facets = [];
   let breadcrumbs = [];
@@ -1756,7 +1852,7 @@ async function collectCatalog(session, options, isSearch) {
     let slicePagesFetched = 0;
     let sliceRawRows = 0;
     const sliceOrganicSkus = new Set();
-    for (let page = startPage; page < startPage + pages && page <= maxPagesAllowed; page += 1) {
+    for (let page = startPage; page < startPage + effectivePages && page <= maxPagesAllowed; page += 1) {
       if (sliceNbPages !== null && page > sliceNbPages) break;
       const url = buildCatalogApiUrl({
         site: siteConfig.site,
@@ -1854,6 +1950,61 @@ async function collectCatalog(session, options, isSearch) {
   const pagesCapped = Boolean(
     nbPages !== null && nbHits !== null && nbPages > 0 && nbHits > nbPages * effectivePerPage,
   );
+  const adSlotsPresent = adCount > 0;
+  const facetZeroHitHint =
+    parsedFacets !== null && (nbHits === 0 || rawRowCount === 0)
+      ? 'Facet filter(s) returned 0 hits. Noon facet values must use exact category-specific option codes from facets[].data[].code (not display names, and option codes vary across categories). Run with --list-facets (MCP listFacets: true) without --facet first to inspect valid codes.'
+      : null;
+
+  if (listFacets) {
+    return {
+      site: siteConfig.site,
+      currency: siteConfig.currency,
+      sourceType: isSearch ? 'search' : 'category',
+      targetKey,
+      query: isSearch ? rawQuery : null,
+      capturedAtUtc,
+      items: [],
+      facets,
+      availableFacets: extractAvailableFacets(facets),
+      breadcrumbs,
+      nbHits,
+      nbPages,
+      pagesFetched: 1,
+      rawRowCount,
+      uniqueSkuCount: 0,
+      adCount,
+      adSlotsPresent,
+      organicRawCount,
+      adSharePct,
+      pagesCapped,
+      facetZeroHitHint,
+      dataQualitySummary: summarizeDataQuality([]),
+      listFacets: true,
+      dedupeReviewPools: Boolean(options.dedupeReviewPools),
+      reviewPoolDedupeSummary: null,
+      filters: {
+        sort: options.sort || sortsToRun[0] || 'popularity',
+        newArrivals: options.newArrivals || null,
+        priceDrop: options.priceDrop || null,
+        brand: options.brand || null,
+        partner: options.partner || null,
+        titleInclude: options.titleInclude || null,
+        titleExclude: options.titleExclude || null,
+        exactTitle: options.exactTitle || null,
+        startPage,
+        rankBy: rankBy ?? null,
+        top: top ?? null,
+        facets: parsedFacets,
+        enrichPdp,
+        enrichPdpLimit,
+        enrichPdpMissingOnly,
+        listFacets: true,
+        enrichPdpAfterRank,
+        dedupeReviewPools,
+      },
+    };
+  }
 
   const shouldDedupe = Boolean(options.dedupe);
   const shouldExcludeAds = Boolean(options.excludeAds);
@@ -1895,12 +2046,17 @@ async function collectCatalog(session, options, isSearch) {
     (titleIncludeRe || titleExcludeRe || exactTitleRe) && preFilterCount > 0
       ? Math.round((items.length / preFilterCount) * 10000) / 100
       : null;
-  let enrichmentSummary = null;
-  if (enrichPdp) {
-    for (const item of items) {
+  for (const item of items) {
+    if (item && typeof item === 'object') {
+      item.data_quality_warnings = detectDataQualityWarnings(item);
+    }
+  }
+  const runPdpEnrichment = async (targetItems) => {
+    let summary = null;
+    for (const item of targetItems) {
       if (item && typeof item === 'object') item.pdp_enriched = false;
     }
-    const candidateItems = items.filter((item) => {
+    const candidateItems = targetItems.filter((item) => {
       if (!enrichPdpMissingOnly) return true;
       const missingBrand = !item.brand || item.brand_source === 'unknown';
       const missingRatingCount =
@@ -1984,7 +2140,10 @@ async function collectCatalog(session, options, isSearch) {
         item.partner_code = pdp.partner_code ?? null;
         item.best_price_with_offers = pdp.bestPriceWithOffers?.price ?? null;
         item.best_price_coupon_code = pdp.bestPriceWithOffers?.couponCode ?? null;
-        pdpSpecsByItem.set(item, pdp.specifications ?? {});
+        item.pdp_specifications = isPlainObject(pdp.specifications) ? pdp.specifications : {};
+        item.category_code = pdp.categoryCode ?? null;
+        item.variant_groups = summarizePdpGroups(pdp.groups, pdp.sku || item.sku);
+        pdpSpecsByItem.set(item, pdp.specifications);
         enriched += 1;
         emitProgress(onProgress, {
           stage: 'enrich_pdp',
@@ -2017,15 +2176,16 @@ async function collectCatalog(session, options, isSearch) {
         });
       }
     }
-    applyCanonicalBrands(items, { brandFacetMap, brandAliases: parsedAliases });
+    applyCanonicalBrands(targetItems, { brandFacetMap, brandAliases: parsedAliases });
     for (const [item, specs] of pdpSpecsByItem.entries()) {
       item.data_quality_warnings = detectDataQualityWarnings({
         ...item,
         specifications: specs,
       });
     }
-    enrichmentSummary = {
+    summary = {
       enabled: true,
+      stage: enrichPdpAfterRank ? 'after_rank' : 'before_rank',
       missingOnly: enrichPdpMissingOnly,
       limit: enrichPdpLimit,
       candidates,
@@ -2036,6 +2196,22 @@ async function collectCatalog(session, options, isSearch) {
       capped: candidates > enrichPdpLimit,
       errors,
     };
+    return summary;
+  };
+  let enrichmentSummary = null;
+  if (enrichPdp && !enrichPdpAfterRank) {
+    enrichmentSummary = await runPdpEnrichment(items);
+  }
+  let reviewPoolDedupeSummary = null;
+  if (dedupeReviewPools) {
+    const collapsed = collapseSharedReviewPools(items);
+    items = collapsed.items;
+    reviewPoolDedupeSummary = {
+      collapsedPoolCount: collapsed.collapsedPoolCount,
+      droppedVariantCount: collapsed.droppedVariantCount,
+      beforeCount: collapsed.beforeCount,
+      afterCount: collapsed.afterCount,
+    };
   }
   if (
     (rankBy !== undefined && rankBy !== null) ||
@@ -2043,8 +2219,38 @@ async function collectCatalog(session, options, isSearch) {
   ) {
     items = rankAndLimitProducts(items, { rankBy, top }).items;
   }
+  if (enrichPdp && enrichPdpAfterRank) {
+    enrichmentSummary = await runPdpEnrichment(items);
+  }
   const uniqueSkuCount = new Set(items.map((item) => item.sku || item.offer_code).filter(Boolean)).size;
+  const collapsedPoolMeta = dedupeReviewPools
+    ? items
+        .filter(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            Array.isArray(item.review_pool_skus) &&
+            typeof item.review_pool_key === 'string',
+        )
+        .map((item) => ({
+          item,
+          suspected_shared_review_pool: item.suspected_shared_review_pool,
+          review_pool_key: item.review_pool_key,
+          review_pool_skus: item.review_pool_skus,
+          review_pool_sku_count: item.review_pool_sku_count,
+          review_pool_min_price: item.review_pool_min_price,
+          review_pool_max_price: item.review_pool_max_price,
+        }))
+    : [];
   const sharedPoolStats = annotateSharedReviewPools(items);
+  for (const meta of collapsedPoolMeta) {
+    meta.item.suspected_shared_review_pool = meta.suspected_shared_review_pool;
+    meta.item.review_pool_key = meta.review_pool_key;
+    meta.item.review_pool_skus = meta.review_pool_skus;
+    meta.item.review_pool_sku_count = meta.review_pool_sku_count;
+    meta.item.review_pool_min_price = meta.review_pool_min_price;
+    meta.item.review_pool_max_price = meta.review_pool_max_price;
+  }
   const withBsr = items.filter(
     (item) =>
       item.bsr_numeric !== null &&
@@ -2090,6 +2296,8 @@ async function collectCatalog(session, options, isSearch) {
     capturedAtUtc,
     items,
     facets,
+    availableFacets: null,
+    listFacets: false,
     breadcrumbs,
     nbHits,
     nbPages,
@@ -2097,9 +2305,12 @@ async function collectCatalog(session, options, isSearch) {
     rawRowCount,
     uniqueSkuCount,
     adCount,
+    adSlotsPresent,
     organicRawCount,
     adSharePct,
     pagesCapped,
+    facetZeroHitHint,
+    dataQualitySummary: summarizeDataQuality(items),
     filteredOutCount,
     titleMatchSharePct,
     priceField: 'effective_price (sale_price ?? price ?? best_price)',
@@ -2126,6 +2337,8 @@ async function collectCatalog(session, options, isSearch) {
     sharedReviewPoolGroupCount: sharedPoolStats.sharedReviewPoolGroupCount,
     sharedReviewPoolSkuCount: sharedPoolStats.sharedReviewPoolSkuCount,
     enrichmentSummary,
+    dedupeReviewPools: Boolean(options.dedupeReviewPools),
+    reviewPoolDedupeSummary,
     filters: {
       sort: options.sort || sortsToRun[0] || 'popularity',
       newArrivals: options.newArrivals || null,
@@ -2142,6 +2355,9 @@ async function collectCatalog(session, options, isSearch) {
       enrichPdp,
       enrichPdpLimit,
       enrichPdpMissingOnly,
+      listFacets: false,
+      enrichPdpAfterRank,
+      dedupeReviewPools,
     },
   };
 }

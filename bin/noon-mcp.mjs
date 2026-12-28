@@ -40,7 +40,7 @@ import { downloadProductImages } from '../src/core/image-downloader.mjs';
 import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let VERSION = '1.7.0';
+let VERSION = '1.7.1';
 try {
   VERSION = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || VERSION;
 } catch {
@@ -146,6 +146,8 @@ function metaFor(command, result, args = {}, extra = {}) {
     rawRowCount: rowCount,
     uniqueSkuCount: result?.uniqueSkuCount ?? result?.organicUniqueSkuCount ?? null,
     adCount: result?.adCount ?? null,
+    adSlotsPresent:
+      result?.adSlotsPresent ?? (result?.adCount != null ? result.adCount > 0 : null),
     organicRawCount: result?.organicRawCount ?? null,
     adSharePct: result?.adSharePct ?? null,
     sourceType: result?.sourceType ?? null,
@@ -161,6 +163,13 @@ function metaFor(command, result, args = {}, extra = {}) {
     sharedReviewPoolGroupCount: result?.sharedReviewPoolGroupCount ?? null,
     sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     ...(result?.enrichmentSummary ? { enrichmentSummary: result.enrichmentSummary } : {}),
+    ...(result?.facetZeroHitHint ? { facetZeroHitHint: result.facetZeroHitHint } : {}),
+    ...(result?.dataQualitySummary && result.dataQualitySummary.totalWarnings > 0
+      ? { dataQualitySummary: result.dataQualitySummary }
+      : {}),
+    ...(result?.reviewPoolDedupeSummary
+      ? { reviewPoolDedupeSummary: result.reviewPoolDedupeSummary }
+      : {}),
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
@@ -364,7 +373,7 @@ const catalogShape = {
   facets: z
     .record(z.string(), z.union([z.string(), z.array(z.string())]))
     .optional()
-    .describe('Official Noon attribute facets, e.g. { "hdd_storage_capacity": "1_tb" } or ["code=value"]'),
+    .describe('Official Noon attribute facets using facets[].data[].code (codes vary by category; discover via listFacets: true), e.g. { "hdd_storage_capacity": "1_0tb_2_0tb" }'),
   brandAliases: z
     .record(z.string(), z.string())
     .optional()
@@ -384,6 +393,18 @@ const catalogShape = {
     .boolean()
     .optional()
     .describe('Only enrich items missing brand or rating_count (default true)'),
+  enrichPdpAfterRank: z
+    .boolean()
+    .optional()
+    .describe('Run PDP enrichment AFTER dedupeReviewPools/rankBy/top so only final Top-N winners are enriched (default false: enrich before ranking)'),
+  dedupeReviewPools: z
+    .boolean()
+    .optional()
+    .describe('Collapse SKUs sharing the same review_pool_key into 1 representative SKU before rankBy/top so multi-variant families do not flood Top-N rankings'),
+  listFacets: z
+    .boolean()
+    .optional()
+    .describe('Fetch page 1 and return compact availableFacets [{ code, name, optionCount, options: [{ code, name, count }] }] with items: [] so you can discover valid official facet codes'),
   inlineLimit: z.coerce.number().int().min(1).max(MAX_INLINE_LIMIT).optional().describe('Max rows inline (default 20, max 50)'),
   outPath: z.string().optional().describe('Optional file path (.json/.csv/.xlsx) for full data'),
   format: z.enum(['json', 'csv', 'xlsx']).optional(),
@@ -415,6 +436,9 @@ function catalogOptions(args, extra = {}) {
     enrichPdp: args.enrichPdp,
     enrichPdpLimit: args.enrichPdpLimit,
     enrichPdpMissingOnly: args.enrichPdpMissingOnly,
+    enrichPdpAfterRank: Boolean(args.enrichPdpAfterRank),
+    dedupeReviewPools: Boolean(args.dedupeReviewPools),
+    listFacets: Boolean(args.listFacets),
     ...extra,
   };
 }
@@ -1046,6 +1070,7 @@ server.registerTool(
         pagesFetched: catalog.pagesFetched,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        adSlotsPresent: catalog.adSlotsPresent ?? summary.adSlotsPresent ?? null,
         organicRawCount: catalog.organicRawCount,
         adSharePct: catalog.adSharePct,
         pagesCapped: catalog.pagesCapped,
@@ -1059,6 +1084,10 @@ server.registerTool(
         startPage: catalog.startPage,
         endPage: catalog.endPage,
         enrichmentSummary: catalog.enrichmentSummary ?? null,
+        facetZeroHitHint: catalog.facetZeroHitHint ?? null,
+        dataQualitySummary: catalog.dataQualitySummary ?? null,
+        dedupeReviewPools: catalog.dedupeReviewPools ?? false,
+        reviewPoolDedupeSummary: catalog.reviewPoolDedupeSummary ?? null,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -1130,6 +1159,8 @@ server.registerTool(
         nbPages: catalog.nbPages,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        adSlotsPresent:
+          catalog.adSlotsPresent ?? (catalog.adCount != null ? catalog.adCount > 0 : null),
         organicRawCount: catalog.organicRawCount,
         adSharePct: catalog.adSharePct,
         fulfillment: catalog.fulfillment,
@@ -1141,6 +1172,10 @@ server.registerTool(
         startPage: catalog.startPage,
         endPage: catalog.endPage,
         enrichmentSummary: catalog.enrichmentSummary ?? null,
+        facetZeroHitHint: catalog.facetZeroHitHint ?? null,
+        dataQualitySummary: catalog.dataQualitySummary ?? null,
+        dedupeReviewPools: catalog.dedupeReviewPools ?? false,
+        reviewPoolDedupeSummary: catalog.reviewPoolDedupeSummary ?? null,
       };
       const { data, savedTo } = await truncateListResult(result, 'winners', args, 'new-winners');
       return { data, metaExtra: { savedTo } };
@@ -1216,6 +1251,8 @@ server.registerTool(
           pagesFetched: catalog.pagesFetched,
           rawRowCount: catalog.rawRowCount,
           adCount: catalog.adCount,
+          adSlotsPresent:
+            catalog.adSlotsPresent ?? (catalog.adCount != null ? catalog.adCount > 0 : null),
           savedRowCount: saved.rowCount,
           savedAdCount: saved.adCount,
           fetchedRawRowCount: catalog.rawRowCount,
@@ -1241,6 +1278,10 @@ server.registerTool(
           sharedReviewPoolGroupCount: catalog.sharedReviewPoolGroupCount,
           sharedReviewPoolSkuCount: catalog.sharedReviewPoolSkuCount,
           filteredOutCount: catalog.filteredOutCount,
+          facetZeroHitHint: catalog.facetZeroHitHint ?? null,
+          dataQualitySummary: catalog.dataQualitySummary ?? null,
+          dedupeReviewPools: catalog.dedupeReviewPools ?? false,
+          reviewPoolDedupeSummary: catalog.reviewPoolDedupeSummary ?? null,
           filters: catalog.filters,
           dbPath: store.dbPath,
         };

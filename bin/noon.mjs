@@ -38,7 +38,7 @@ import { downloadProductImages } from '../src/core/image-downloader.mjs';
 import { fetchFxRate } from '../src/core/fx.mjs';
 
 const packagePath = fileURLToPath(new URL('../package.json', import.meta.url));
-let packageVersion = '1.7.0';
+let packageVersion = '1.7.1';
 try {
   packageVersion = JSON.parse(fs.readFileSync(packagePath, 'utf8')).version || packageVersion;
 } catch {
@@ -57,8 +57,8 @@ Usage:
        [--title-include <regex>] [--title-exclude <regex>] [--exact-title <terms>]
        [--sweep-sorts] [--sorts popularity,price_asc,price_desc,new_arrivals]
        [--facet <code>=<value>]... [--brand-aliases <json-or-file>]
-       [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all]
-       [--exclude-ads] [--dedupe] [--keep-offers]
+       [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all] [--enrich-pdp-after-rank]
+       [--exclude-ads] [--dedupe] [--keep-offers] [--dedupe-review-pools] [--list-facets]
        [--rank-by rating_count|rating_value|bsr|effective_price_asc|effective_price_desc|discount_pct] [--top <n>]
        [--format json|csv|xlsx] [--out <file>]
   noon search <query-or-search-url> [same filters/export flags as category]
@@ -81,14 +81,17 @@ Usage:
        [--proxy <url>] [--format json|csv|xlsx] [--out <file>]
   noon market-summary [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
        [--pages 1..50] [--start-page <n>] [--exact-title <terms>] [--title-include <regex>] [--title-exclude <regex>]
-       [--facet <code>=<value>]... [--brand-aliases <json-or-file>] [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all]
+       [--facet <code>=<value>]... [--brand-aliases <json-or-file>] [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all] [--enrich-pdp-after-rank]
+       [--dedupe-review-pools] [--list-facets]
        [--format json|csv|xlsx] [--out <file>]
   noon new-winners [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en]
        [--window 30_days] [--min-rating 0] [--limit 25] [--title-include <regex>] [--title-exclude <regex>]
-       [--facet <code>=<value>]... [--brand-aliases <json-or-file>] [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all]
+       [--facet <code>=<value>]... [--brand-aliases <json-or-file>] [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all] [--enrich-pdp-after-rank]
+       [--dedupe-review-pools] [--list-facets]
   noon snapshot save [slug-or-url] [--query <keyword>] [--keyword <keyword>] [--site uae-en] [--pages 1..50] [--db <sqlite>]
        [--replace-today] [--keep-offers] [--rank-by <metric>] [--top <n>]
-       [--facet <code>=<value>]... [--brand-aliases <json-or-file>] [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all]
+       [--facet <code>=<value>]... [--brand-aliases <json-or-file>] [--enrich-pdp] [--enrich-pdp-limit 1..200] [--enrich-pdp-all] [--enrich-pdp-after-rank]
+       [--dedupe-review-pools] [--list-facets]
   noon snapshot list [--site <site>] [--target <target>] [--query <keyword>] [--keyword <keyword>]
        [--source-type category|search] [--limit 20] [--db <sqlite>] [--format json|csv|xlsx] [--out <file>]
   noon snapshot diff [--from <runId>] [--to <runId>] [--site <site>] [--target <target>]
@@ -152,6 +155,9 @@ const PARSE_OPTIONS = {
   'enrich-pdp-limit': { type: 'string' },
   'enrich-pdp-all': { type: 'boolean' },
   'enrich-pdp-missing-only': { type: 'boolean' },
+  'enrich-pdp-after-rank': { type: 'boolean' },
+  'dedupe-review-pools': { type: 'boolean' },
+  'list-facets': { type: 'boolean' },
   facet: { type: 'string', multiple: true },
   'brand-aliases': { type: 'string' },
   'start-page': { type: 'string' },
@@ -278,6 +284,8 @@ function makeMeta(command, result, opts, extra = {}) {
     rawRowCount: rowCount,
     uniqueSkuCount: result?.uniqueSkuCount ?? result?.organicUniqueSkuCount ?? null,
     adCount: result?.adCount ?? null,
+    adSlotsPresent:
+      result?.adSlotsPresent ?? (result?.adCount != null ? result.adCount > 0 : null),
     organicRawCount: result?.organicRawCount ?? null,
     adSharePct: result?.adSharePct ?? null,
     sourceType: result?.sourceType ?? null,
@@ -293,6 +301,13 @@ function makeMeta(command, result, opts, extra = {}) {
     sharedReviewPoolGroupCount: result?.sharedReviewPoolGroupCount ?? null,
     sharedReviewPoolSkuCount: result?.sharedReviewPoolSkuCount ?? null,
     ...(result?.enrichmentSummary ? { enrichmentSummary: result.enrichmentSummary } : {}),
+    ...(result?.facetZeroHitHint ? { facetZeroHitHint: result.facetZeroHitHint } : {}),
+    ...(result?.dataQualitySummary && result.dataQualitySummary.totalWarnings > 0
+      ? { dataQualitySummary: result.dataQualitySummary }
+      : {}),
+    ...(result?.reviewPoolDedupeSummary
+      ? { reviewPoolDedupeSummary: result.reviewPoolDedupeSummary }
+      : {}),
     filteredOutCount: result?.filteredOutCount ?? null,
     titleMatchSharePct: result?.titleMatchSharePct ?? null,
     multiOfferSkuCount: result?.multiOfferSkuCount ?? null,
@@ -375,6 +390,9 @@ function getCatalogOptions(opts, positionalSlug, siteKey) {
     enrichPdp: Boolean(opts['enrich-pdp']),
     enrichPdpLimit: parseNumberOption(opts['enrich-pdp-limit'], 'enrich-pdp-limit'),
     enrichPdpMissingOnly: opts['enrich-pdp-all'] ? false : true,
+    enrichPdpAfterRank: Boolean(opts['enrich-pdp-after-rank']),
+    dedupeReviewPools: Boolean(opts['dedupe-review-pools']),
+    listFacets: Boolean(opts['list-facets']),
     onProgress: opts['enrich-pdp']
       ? createCliProgressReporter('enrich-pdp', { quiet: Boolean(opts.quiet) })
       : undefined,
@@ -692,6 +710,8 @@ async function runCommand(opts, positionals) {
             pagesFetched: catalog.pagesFetched,
             rawRowCount: catalog.rawRowCount,
             adCount: catalog.adCount,
+            adSlotsPresent:
+              catalog.adSlotsPresent ?? (catalog.adCount != null ? catalog.adCount > 0 : null),
             savedRowCount: saved.rowCount,
             savedAdCount: saved.adCount,
             fetchedRawRowCount: catalog.rawRowCount,
@@ -717,6 +737,10 @@ async function runCommand(opts, positionals) {
             sharedReviewPoolGroupCount: catalog.sharedReviewPoolGroupCount,
             sharedReviewPoolSkuCount: catalog.sharedReviewPoolSkuCount,
             filteredOutCount: catalog.filteredOutCount,
+            facetZeroHitHint: catalog.facetZeroHitHint ?? null,
+            dataQualitySummary: catalog.dataQualitySummary ?? null,
+            dedupeReviewPools: catalog.dedupeReviewPools ?? false,
+            reviewPoolDedupeSummary: catalog.reviewPoolDedupeSummary ?? null,
             filters: catalog.filters,
             dbPath: store.dbPath,
           };
@@ -1091,6 +1115,7 @@ async function runCommand(opts, positionals) {
         pagesFetched: catalog.pagesFetched,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        adSlotsPresent: catalog.adSlotsPresent ?? summary.adSlotsPresent ?? null,
         organicRawCount: catalog.organicRawCount,
         adSharePct: catalog.adSharePct,
         pagesCapped: catalog.pagesCapped,
@@ -1104,6 +1129,10 @@ async function runCommand(opts, positionals) {
         startPage: catalog.startPage,
         endPage: catalog.endPage,
         enrichmentSummary: catalog.enrichmentSummary ?? null,
+        facetZeroHitHint: catalog.facetZeroHitHint ?? null,
+        dataQualitySummary: catalog.dataQualitySummary ?? null,
+        dedupeReviewPools: catalog.dedupeReviewPools ?? false,
+        reviewPoolDedupeSummary: catalog.reviewPoolDedupeSummary ?? null,
         filters: catalog.filters,
         query: catalog.query,
         sourceType: catalog.sourceType,
@@ -1152,6 +1181,8 @@ async function runCommand(opts, positionals) {
         nbPages: catalog.nbPages,
         rawRowCount: catalog.rawRowCount,
         adCount: catalog.adCount,
+        adSlotsPresent:
+          catalog.adSlotsPresent ?? (catalog.adCount != null ? catalog.adCount > 0 : null),
         organicRawCount: catalog.organicRawCount,
         adSharePct: catalog.adSharePct,
         fulfillment: catalog.fulfillment,
@@ -1163,6 +1194,10 @@ async function runCommand(opts, positionals) {
         startPage: catalog.startPage,
         endPage: catalog.endPage,
         enrichmentSummary: catalog.enrichmentSummary ?? null,
+        facetZeroHitHint: catalog.facetZeroHitHint ?? null,
+        dataQualitySummary: catalog.dataQualitySummary ?? null,
+        dedupeReviewPools: catalog.dedupeReviewPools ?? false,
+        reviewPoolDedupeSummary: catalog.reviewPoolDedupeSummary ?? null,
       };
     });
     const exported = await maybeExport(opts, result, result.winners, 'NewWinners', {

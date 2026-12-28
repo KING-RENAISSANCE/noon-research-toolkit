@@ -154,6 +154,7 @@ export function applyCanonicalBrands(items, { brandFacetMap, brandAliases } = {}
   const list = Array.isArray(items) ? items : [];
   const aliases = normalizeBrandAliases(brandAliases);
   const variantsByKey = new Map();
+  const facetDisplayByLower = new Map();
   const addVariant = (key, label) => {
     if (!key || !label) return;
     if (!variantsByKey.has(key)) variantsByKey.set(key, new Map());
@@ -169,11 +170,34 @@ export function applyCanonicalBrands(items, { brandFacetMap, brandAliases } = {}
   for (const facetValue of facetValuesOf(brandFacetMap)) {
     const label = typeof facetValue === 'string' ? facetValue.trim() : '';
     if (!label) continue;
-    addVariant(label.toLowerCase(), label);
+    const key = label.toLowerCase();
+    addVariant(key, label);
+    const existing = facetDisplayByLower.get(key);
+    if (!existing) {
+      facetDisplayByLower.set(key, label);
+    } else {
+      const existingMixed = hasUpper(existing) && hasLower(existing) ? 1 : 0;
+      const candidateMixed = hasUpper(label) && hasLower(label) ? 1 : 0;
+      const existingUpper = hasUpper(existing) ? 1 : 0;
+      const candidateUpper = hasUpper(label) ? 1 : 0;
+      if (
+        candidateMixed > existingMixed ||
+        (candidateMixed === existingMixed && candidateUpper > existingUpper)
+      ) {
+        facetDisplayByLower.set(key, label);
+      }
+    }
   }
   const canonicalByKey = new Map();
   for (const [key, variants] of variantsByKey.entries()) {
     canonicalByKey.set(key, canonicalizeBrandLabel(variants));
+  }
+  for (const [key, facetLabel] of facetDisplayByLower.entries()) {
+    if (!hasUpper(facetLabel)) continue;
+    const current = canonicalByKey.get(key);
+    if (!current || !hasUpper(current)) {
+      canonicalByKey.set(key, facetLabel);
+    }
   }
   const codeToBrand = new Map();
   for (const item of list) {
@@ -551,6 +575,114 @@ export function annotateSharedReviewPools(items, { minRatingCount = 5 } = {}) {
   };
 }
 
+function comparePoolRepresentative(a, b) {
+  const aSponsored = Boolean(a?.is_sponsored);
+  const bSponsored = Boolean(b?.is_sponsored);
+  if (aSponsored !== bSponsored) return aSponsored ? 1 : -1;
+
+  const aBsr = toFiniteNumber(a?.bsr_numeric);
+  const bBsr = toFiniteNumber(b?.bsr_numeric);
+  const aHasBsr = aBsr !== null;
+  const bHasBsr = bBsr !== null;
+  if (aHasBsr !== bHasBsr) return aHasBsr ? -1 : 1;
+  if (aHasBsr && bHasBsr && aBsr !== bBsr) return aBsr - bBsr;
+
+  const aPrice = effectivePrice(a);
+  const bPrice = effectivePrice(b);
+  const aHasPrice = aPrice !== null;
+  const bHasPrice = bPrice !== null;
+  if (aHasPrice !== bHasPrice) return aHasPrice ? -1 : 1;
+  if (aHasPrice && bHasPrice && aPrice !== bPrice) return aPrice - bPrice;
+
+  const aPage = toFiniteNumber(a?.page);
+  const bPage = toFiniteNumber(b?.page);
+  const aPageVal = aPage === null ? Infinity : aPage;
+  const bPageVal = bPage === null ? Infinity : bPage;
+  if (aPageVal !== bPageVal) return aPageVal - bPageVal;
+  const aRank = toFiniteNumber(a?.rank_on_page);
+  const bRank = toFiniteNumber(b?.rank_on_page);
+  const aRankVal = aRank === null ? Infinity : aRank;
+  const bRankVal = bRank === null ? Infinity : bRank;
+  if (aRankVal !== bRankVal) return aRankVal - bRankVal;
+  const aSku = String(a?.sku ?? productKey(a) ?? '');
+  const bSku = String(b?.sku ?? productKey(b) ?? '');
+  return aSku.localeCompare(bSku);
+}
+
+function skuOfPoolItem(item) {
+  if (!item || typeof item !== 'object') return '';
+  const raw = item.sku ?? item.catalog_sku ?? productKey(item);
+  return raw === null || raw === undefined ? '' : String(raw).trim();
+}
+
+export function collapseSharedReviewPools(items, { minRatingCount = 5 } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  annotateSharedReviewPools(list, { minRatingCount });
+  const groupsByPoolKey = new Map();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.suspected_shared_review_pool !== true || !item.review_pool_key) continue;
+    const poolKey = String(item.review_pool_key);
+    if (!groupsByPoolKey.has(poolKey)) groupsByPoolKey.set(poolKey, []);
+    groupsByPoolKey.get(poolKey).push(item);
+  }
+  const collapsedPools = new Map();
+  let collapsedPoolCount = 0;
+  for (const [poolKey, members] of groupsByPoolKey.entries()) {
+    const skus = new Set();
+    for (const member of members) {
+      const sku = skuOfPoolItem(member);
+      if (sku) skus.add(sku);
+    }
+    if (members.length < 2 || skus.size < 2) continue;
+    collapsedPoolCount += 1;
+    const rep = [...members].sort(comparePoolRepresentative)[0];
+    let minPrice = null;
+    let maxPrice = null;
+    for (const member of members) {
+      const price = effectivePrice(member);
+      if (price === null) continue;
+      minPrice = minPrice === null ? price : Math.min(minPrice, price);
+      maxPrice = maxPrice === null ? price : Math.max(maxPrice, price);
+    }
+    const reviewPoolSkus = Array.from(skus).sort();
+    collapsedPools.set(poolKey, {
+      representative: {
+        ...rep,
+        review_pool_skus: reviewPoolSkus,
+        review_pool_sku_count: reviewPoolSkus.length,
+        review_pool_min_price: minPrice,
+        review_pool_max_price: maxPrice,
+      },
+    });
+  }
+  const emittedPoolKeys = new Set();
+  const collapsedItems = [];
+  for (const item of list) {
+    const poolKey =
+      item &&
+      typeof item === 'object' &&
+      item.suspected_shared_review_pool === true &&
+      item.review_pool_key
+        ? String(item.review_pool_key)
+        : null;
+    if (poolKey && collapsedPools.has(poolKey)) {
+      if (emittedPoolKeys.has(poolKey)) continue;
+      emittedPoolKeys.add(poolKey);
+      collapsedItems.push(collapsedPools.get(poolKey).representative);
+      continue;
+    }
+    collapsedItems.push(item);
+  }
+  return {
+    items: collapsedItems,
+    beforeCount: list.length,
+    afterCount: collapsedItems.length,
+    collapsedPoolCount,
+    droppedVariantCount: list.length - collapsedItems.length,
+  };
+}
+
 function buildOfferCodeIndex(items) {
   const offerCodesBySku = new Map();
   for (const item of items) {
@@ -786,6 +918,7 @@ export function computeMarketSummary(catalogResult) {
   const fetchedAdCount = hasFetchMeta
     ? (result.adCount ?? dedupeStats.adCount)
     : dedupeStats.adCount;
+  const adSlotsPresent = fetchedAdCount > 0;
   const organicRawCount = fetchedRawRowCount - fetchedAdCount;
   const adSharePct =
     fetchedRawRowCount > 0 ? Math.round((fetchedAdCount / fetchedRawRowCount) * 10000) / 100 : 0;
@@ -970,6 +1103,7 @@ export function computeMarketSummary(catalogResult) {
     pagesFetched: result.pagesFetched ?? null,
     rawRowCount: fetchedRawRowCount,
     adCount: fetchedAdCount,
+    adSlotsPresent,
     organicRawCount,
     adSharePct,
     pagesCapped: result.pagesCapped ?? null,
